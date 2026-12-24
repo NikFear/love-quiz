@@ -122,8 +122,12 @@ async function receive(r, topic, bytes) {
     if (e.t === 'round' && Array.isArray(e.qs)) markUsed(e.qs.map(q => q && q.id).filter(x => typeof x === 'string'));
   }
   if (changed && room === r) {
+    const waited = ui.screen === 'room' && partnerPicks(), was = current();
     r.env.sort((a, b) => a.ts - b.ts);
-    saveRoom(); build(); refresh();
+    saveRoom(); build();
+    const T = current();
+    if (waited && T && T !== was && T.id !== was?.id && T.by === S.partner) go('play', { rid: T.id, reveal: null, sel: { a: null, g: null } });
+    else refresh();
   }
 }
 
@@ -145,13 +149,15 @@ async function doPublish() {
   pubBusy = true;
   try {
     const keep = new Set(S.list.slice(-15).map(R => R.id)); // останні 15 раундів
-    let hi = null;
+    let hi = null, claim = null;
     const mine = [];
     for (const e of r.env) {
       if (e.p !== me.id) continue;
       if (e.t === 'hi') hi = e;
+      else if (e.t === 'pick') claim = e;
       else if ((e.t === 'round' || e.t === 'ans') && keep.has(e.r)) mine.push(e);
     }
+    if (claim) mine.push(claim);
     if (hi) mine.unshift(hi);
     const bytes = await seal(r.key, { v: 1, env: mine });
     if (room !== r) return; // поки шифрували, з пари вже вийшли
@@ -244,7 +250,7 @@ function cleanQ(x) {
   return o.length >= 2 ? { ...q, o } : null;
 }
 function build() {
-  S = { players: {}, rounds: {}, list: [], partner: null, maybeMe: [] };
+  S = { players: {}, rounds: {}, list: [], partner: null, maybeMe: [], picks: {} };
   if (!room) return;
   // У парі рівно двоє: мої id (з усіх моїх пристроїв) — це я, решта — партнер.
   const al = aliases(), mine = new Set([me.id, ...al.yes]);
@@ -256,6 +262,8 @@ function build() {
     const who = canon(e.p), name = typeof e.n === 'string' ? e.n.trim().slice(0, 30) : '';
     const P = S.players[who] ||= { name: '' };
     if (name) P.name = name;
+    if (e.t === 'pick') S.picks[who] = { on: !!e.on, s: Number.isFinite(e.s) ? e.s : e.ts, ts: e.ts };
+    if (e.t === 'round') S.picks[who] = null; // вибір зроблено
     if (e.p === me.id) myTs = Math.min(myTs, e.ts);
     else if (!mine.has(e.p) && !al.no.includes(e.p)) { const o = others[e.p] ||= { id: e.p, name: '', ts: e.ts }; if (name) o.name = name; }
     if (e.t === 'round' && typeof e.r === 'string' && !S.rounds[e.r] && Array.isArray(e.qs)) {
@@ -321,6 +329,33 @@ function stats(R) {
   st.done = st.mine === st.n && st.theirs === st.n;
   return st;
 }
+// Питання вибирає хтось один: хто перший відкрив «Новий раунд». Заявка діє 3 хв
+// (і поновлюється, поки екран відкритий), щоб забутий телефон не блокував гру.
+const PICK_TTL = 180000;
+const livePick = id => { const p = S && id && S.picks[id]; return p && p.on && Date.now() - p.ts < PICK_TTL ? p : null; };
+function partnerPicks() {
+  const P = S && livePick(S.partner), M = livePick(me.id);
+  return !!P && (!M || P.s < M.s || (P.s === M.s && S.partner < me.id));
+}
+function syncPick() { // моя заявка відповідає тому, чи відкрито в мене вибір
+  if (!room || !S) return;
+  const raw = S.picks[me.id], M = livePick(me.id);
+  if (ui.screen === 'setup') { if (!M || Date.now() - M.ts > 60000) send({ t: 'pick', on: 1, s: M ? M.s : Date.now() }); }
+  else if (raw && raw.on) send({ t: 'pick', on: 0 });
+}
+let wasPicking = false;
+setInterval(() => {
+  if (!room || document.visibilityState !== 'visible') return;
+  if (ui.screen === 'setup') syncPick();
+  const now = partnerPicks();
+  if (now !== wasPicking) { wasPicking = now; refresh(); } // заявка партнера застаріла
+}, 5000);
+function newRound(cls, text) {
+  return partnerPicks()
+    ? `<div class="card" role="status"><h2>${esc(pName())} вибирає питання…</h2><p>Нічого натискати не треба: щойно вибір буде готовий, відкриється спільний раунд.</p></div>`
+    : `<button class="btn ${cls}" data-act="setup">${text}</button>`;
+}
+
 // Обоє могли натиснути «Почати» й опинитися в різних раундах. Спільним вважаємо
 // найновіший: на обох телефонах він однаковий, тож назустріч ніхто не розминеться.
 function togetherRound(R) { // куди перейти з раунду R, щоб грати разом
@@ -415,8 +450,13 @@ addEventListener('popstate', ev => {
 });
 
 function render() {
-  updateNet();
   if (!room && ui.screen !== 'start') ui.screen = 'start';
+  if (ui.screen === 'setup' && partnerPicks()) { // партнер відкрив вибір раніше
+    ui.screen = 'room';
+    try { history.replaceState({ s: 'room', rid: ui.rid }, ''); } catch {}
+  }
+  syncPick();
+  updateNet();
   const v = views[ui.screen] || views.start;
   app.innerHTML = v();
   after[ui.screen]?.();
@@ -481,7 +521,8 @@ const views = {
         <button class="btn ${myLeft ? 'ghost' : ''}" data-act="results" data-r="${esc(R.id)}">${st.done ? `Результат: ${st.score}%` : 'Відповіді й результат'}</button>
       </div>`;
     }
-    html += `<button class="btn ${R && !stats(R).done ? 'ghost' : 'sun'}" data-act="setup">${R ? 'Новий раунд' : 'Обрати питання і почати'}</button>`;
+    html += newRound(R && !stats(R).done ? 'ghost' : 'sun', R ? 'Новий раунд' : 'Обрати питання і почати');
+    if (!R && !partnerPicks()) html += '<p class="note">Питання вибирає хтось один — другий одразу потрапить у той самий раунд.</p>';
     const past = S.list.slice(0, -1).filter(x => { const st = stats(x); return st.mine || st.theirs; }).reverse();
     if (past.length) {
       html += `<div class="card"><h2>Ваші раунди</h2>${past.map(x => {
@@ -556,7 +597,7 @@ const views = {
       ${st.both ? `<p class="big">${st.score}%</p><h1>${esc(verdict(R, st.score))}</h1>` : `<h1>Чекаємо відповіді</h1>`}
       ${st.done ? '' : `<p class="lead">${st.mine < st.n ? `Тобі лишилось ${qCount(st.n - st.mine)}. ` : ''}${st.theirs < st.n ? `${pn}: ${st.theirs} з ${st.n}. Результат оновиться сам.` : ''}</p>`}
       </section>`;
-    html += togetherCard(R);
+    html += togetherCard(st.done ? null : R);
     if (st.mine < st.n) html += `<button class="btn sun" data-act="play" data-r="${esc(R.id)}">Відповідати далі</button>`;
     if (R.mode === 'know' && st.both) {
       html += `<div class="card"><h2>Хто кого краще знає</h2>
@@ -580,7 +621,7 @@ const views = {
         <span>${pn}: <b>${b ? esc(label(q, b.a, S.partner)) : 'ще думає…'}</b></span>${g}</div></li>`;
     }).join('');
     html += `<div class="card"><h2>Усі відповіді</h2>${items ? `<ul class="list">${items}</ul>` : '<p class="empty">Тут з\'являться відповіді, щойно ти почнеш грати.</p>'}</div>`;
-    html += `<button class="btn sun" data-act="setup">Новий раунд</button>`;
+    html += newRound('sun', 'Новий раунд');
     if (st.both) html += `<button class="btn ghost" data-act="shareResult" data-r="${esc(R.id)}">Поділитися результатом</button>`;
     return html;
   },

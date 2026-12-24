@@ -1,7 +1,7 @@
 // Кеш оболонки застосунку, щоб він відкривався навіть без інтернету.
 // Після змін у файлах збільште номер версії тут і в index.html (?v=…) — телефони підтягнуть оновлення.
-const CACHE = 'my-dvoye-v3';
-const SHELL = ['./', 'index.html', 'app.js?v=3', 'questions.js?v=3', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
+const CACHE = 'my-dvoye-v4';
+const SHELL = ['./', 'index.html', 'app.js?v=4', 'questions.js?v=4', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
