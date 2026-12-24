@@ -59,6 +59,14 @@ async function unseal(key, u) {
 let room = null;   // { code, base, key, env[], seen, links[], pending }
 let S = null;      // стан, зібраний з усіх повідомлень
 
+// Safari та іконка на екрані iPhone мають окрему пам'ять, тож одна людина може
+// мати кілька id. Тут — які з чужих id насправді мої (yes), а які точно ні (no).
+const aliasKey = code => 'md:alias:' + code;
+function aliases() {
+  const a = (room && store.get(aliasKey(room.code), null)) || {};
+  return { yes: Array.isArray(a.yes) ? a.yes : [], no: Array.isArray(a.no) ? a.no : [] };
+}
+
 const okEnv = e => !!e && typeof e === 'object' && typeof e.u === 'string' && typeof e.p === 'string' && typeof e.t === 'string' && Number.isFinite(e.ts);
 
 async function openRoom(code) {
@@ -80,9 +88,9 @@ function closeRoom() { if (room) { room.links.forEach(L => L.close()); room.link
 function leaveRoom() {
   if (!room) return;
   // прибираємо свій збережений стан з брокера (порожнє retained-повідомлення)
-  room.links.forEach(L => L.publish(room.base + '/' + me.id, new Uint8Array(0)));
+  for (const id of [me.id, ...aliases().yes]) room.links.forEach(L => L.publish(room.base + '/' + id, new Uint8Array(0)));
   closeRoom();
-  store.del('md:r:' + room.code); store.del('md:cur');
+  store.del('md:r:' + room.code); store.del(aliasKey(room.code)); store.del('md:cur');
   room = null; S = null;
   updateNet();
 }
@@ -221,30 +229,45 @@ function cleanQ(x) {
   return o.length >= 2 ? { ...q, o } : null;
 }
 function build() {
-  S = { players: {}, order: [], rounds: {}, list: [], partner: null };
+  S = { players: {}, rounds: {}, list: [], partner: null, maybeMe: [] };
   if (!room) return;
+  // У парі рівно двоє: мої id (з усіх моїх пристроїв) — це я, решта — партнер.
+  const al = aliases(), mine = new Set([me.id, ...al.yes]);
+  S.partner = room.env.find(e => !mine.has(e.p))?.p || null;
+  const canon = id => (mine.has(id) ? me.id : S.partner);
+  const others = {};
+  let myTs = Infinity;
   for (const e of room.env) {
-    if (!S.players[e.p]) { S.players[e.p] = { name: '' }; S.order.push(e.p); }
-    if (typeof e.n === 'string' && e.n.trim()) S.players[e.p].name = e.n.trim().slice(0, 30);
+    const who = canon(e.p), name = typeof e.n === 'string' ? e.n.trim().slice(0, 30) : '';
+    const P = S.players[who] ||= { name: '' };
+    if (name) P.name = name;
+    if (e.p === me.id) myTs = Math.min(myTs, e.ts);
+    else if (!mine.has(e.p) && !al.no.includes(e.p)) { const o = others[e.p] ||= { id: e.p, name: '', ts: e.ts }; if (name) o.name = name; }
     if (e.t === 'round' && typeof e.r === 'string' && !S.rounds[e.r] && Array.isArray(e.qs)) {
       const qs = e.qs.map(cleanQ).filter(Boolean);
       if (qs.length) {
-        const R = { id: e.r, by: e.p, mode: e.m === 'know' ? 'know' : 'same', qs, ts: e.ts, ans: {} };
+        const R = { id: e.r, by: canon(e.p), mode: e.m === 'know' ? 'know' : 'same', qs, ts: e.ts, ans: {} };
         S.rounds[e.r] = R; S.list.push(R);
       }
     }
   }
-  S.partner = S.order.find(id => id !== me.id) || null;
+  // Чи не заходжу я вдруге? Так, якщо тут уже є моє ім'я або двоє різних людей до мене.
+  const low = s => s.toLocaleLowerCase('uk');
+  const list = Object.values(others).filter(o => o.name);
+  const same = list.filter(o => low(o.name) === low(me.name || ''));
+  const before = list.filter(o => o.ts < myTs);
+  if (same.length) S.maybeMe = same;
+  else if (new Set(before.map(o => low(o.name))).size > 1) S.maybeMe = before;
   for (const e of room.env) {
     if (e.t !== 'ans') continue;
     const R = S.rounds[e.r];
-    if (!R || (e.p !== me.id && e.p !== S.partner)) continue;
+    if (!R) continue;
     const q = Number.isInteger(e.i) ? R.qs[e.i] : null;
     if (!q) continue;
     const max = q.w ? 3 : q.o.length;
     if (!(Number.isInteger(e.a) && e.a >= 0 && e.a < max)) continue;
     const g = !q.w && Number.isInteger(e.g) && e.g >= 0 && e.g < max ? e.g : null;
-    const A = R.ans[e.p] ||= {};
+    const A = R.ans[canon(e.p)] ||= {};
     if (!A[e.i]) A[e.i] = { a: e.a, g };
   }
 }
@@ -333,6 +356,8 @@ function settleScene(d) {
 }
 
 // ---------- екрани ----------
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isInstalled = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 const ui = {
   screen: 'start', rid: null, sel: { a: null, g: null }, reveal: null, leaving: false, animate: false,
   setup: (() => { const s = store.get('md:setup', null); return s && Array.isArray(s.cats) ? s : { mode: 'same', cats: ['quick', 'taste', 'us', 'who'], n: 15 }; })(),
@@ -370,6 +395,9 @@ const views = {
     return `<section class="hero">${scene(0)}
       <h1>Наскільки ви схожі?</h1>
       <p class="lead">Гра для пари: кожен відповідає на своєму телефоні, а потім ви бачите відповіді одне одного.</p></section>
+      ${isIOS && !isInstalled ? `<div class="card"><h2>На iPhone спершу додай гру на екран</h2>
+        <p>У Safari натисни «Поділитися» → «На початковий екран» і відкрий гру вже з іконки.${CODE_RE.test(code) ? ` Там введи код <b>${esc(code)}</b>.` : ''}</p>
+        <p class="mute">Safari та іконка зберігають дані окремо, тож краще одразу грати з іконки.</p></div>` : ''}
       <form class="card" id="startForm" novalidate>
         <label for="nm">Як тебе звати?</label>
         <input id="nm" maxlength="30" autocomplete="given-name" enterkeyhint="next" value="${esc(me.name)}" placeholder="Ім'я">
@@ -385,8 +413,20 @@ const views = {
 
   room() {
     const R = current();
+    const links = `<nav class="links">
+      <button data-act="custom">Свої питання (${custom().length})</button>
+      <button data-act="invite">Код пари: ${esc(room.code)}</button>
+      <button data-act="leave">${ui.leaving ? 'Точно вийти? Історія зникне з цього телефона' : 'Вийти з пари'}</button></nav>`;
     let html = `<section class="hero sm">${scene(S.partner ? 0 : 34, !!S.partner)}
-      <h1>${esc(me.name || 'Ти')} + ${S.partner ? esc(pName()) : '?'}</h1></section>`;
+      <h1>${esc(me.name || 'Ти')}${S.maybeMe.length ? '' : ` + ${S.partner ? esc(pName()) : '?'}`}</h1></section>`;
+    if (S.maybeMe.length) {
+      const names = [...new Map(S.maybeMe.map(o => [o.name.toLocaleLowerCase('uk'), o.name])).values()];
+      html += `<div class="card"><h2>Це теж ти?</h2>
+        <p>У цій парі вже є ${names.map(n => `<b>${esc(n)}</b>`).join(' та ')}. Якщо це ти з іншого пристрою чи браузера, історія об'єднається.</p>
+        ${names.map(n => `<button class="btn" data-act="itsme" data-v="${esc(n)}">Так, ${esc(n)} — це я</button>`).join('')}
+        <button class="btn ghost" data-act="notme">${names.length > 1 ? 'Ні, я тут уперше' : 'Ні, це мій партнер'}</button></div>`;
+      return html + links; // спершу з'ясовуємо, хто це, щоб відповіді не змішались
+    }
     if (!S.partner) {
       html += `<div class="card"><h2>Надішли код партнеру</h2>
         <div class="code" aria-label="Код пари">${esc(room.code)}</div>
@@ -412,11 +452,7 @@ const views = {
         return `<button class="hist" data-act="results" data-r="${esc(x.id)}"><span>${esc(fmtDate(x.ts))}<small>${modeName(x.mode)} · ${qCount(st.n)}${st.done ? '' : ' · не завершено'}</small></span><b>${st.score}%</b></button>`;
       }).join('')}</div>`;
     }
-    html += `<nav class="links">
-      <button data-act="custom">Свої питання (${custom().length})</button>
-      <button data-act="invite">Код пари: ${esc(room.code)}</button>
-      <button data-act="leave">${ui.leaving ? 'Точно вийти? Історія зникне з цього телефона' : 'Вийти з пари'}</button></nav>`;
-    return html;
+    return html + links;
   },
 
   setup() {
@@ -627,6 +663,18 @@ const actions = {
     const R = roundById(b.dataset.r); if (!R) return;
     const st = stats(R);
     shareText(`${me.name} + ${pName()}: ${st.score}% — ${verdict(R, st.score)} (гра «Ми двоє», ${modeName(R.mode).toLowerCase()})`, appUrl(), b);
+  },
+  itsme(b) {
+    const a = aliases(), v = b.dataset.v.toLocaleLowerCase('uk');
+    const ids = S.maybeMe.filter(o => o.name.toLocaleLowerCase('uk') === v).map(o => o.id);
+    const rest = S.maybeMe.filter(o => !ids.includes(o.id)).map(o => o.id);
+    store.set(aliasKey(room.code), { yes: [...a.yes, ...ids], no: [...a.no, ...rest] });
+    build(); render();
+  },
+  notme() {
+    const a = aliases();
+    store.set(aliasKey(room.code), { yes: a.yes, no: [...a.no, ...S.maybeMe.map(o => o.id)] });
+    build(); render();
   },
   home() { go('room', { reveal: null, leaving: false }); },
   toStart() { go('start'); },
