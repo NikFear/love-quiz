@@ -586,11 +586,18 @@ const ui = {
   setup: (() => { const s = store.get('md:setup', null); return s && Array.isArray(s.cats) ? s : { mode: 'same', cats: ['quick', 'taste', 'us', 'who'], n: 15 }; })(),
 };
 
+// Нова версія вже завантажилась: перезапускаємось там, де це нічого не перерве.
+let stale = false;
+function freshen() {
+  const calm = ui.screen === 'room' || ui.screen === 'results' || (ui.screen === 'start' && document.activeElement?.tagName !== 'INPUT');
+  if (stale && calm) { stale = false; location.reload(); }
+}
 function go(screen, extra = {}, push = true) {
   Object.assign(ui, { screen }, extra);
   if (push) try { history.pushState({ s: screen, rid: ui.rid }, ''); } catch {}
   render();
   scrollTo(0, 0);
+  freshen();
 }
 addEventListener('popstate', ev => {
   const st = ev.state || {};
@@ -1058,7 +1065,15 @@ async function boot() {
 boot();
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  const sw = navigator.serviceWorker, had = !!sw.controller;
+  let reg = null, asked = Date.now();
+  addEventListener('load', () => sw.register('sw.js').then(r => { reg = r; }).catch(() => {}));
+  sw.addEventListener('controllerchange', () => { if (had) { stale = true; freshen(); } });
+  // гра могла лишатись відкритою кілька днів — перевіряємо оновлення, коли до неї повертаються
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !reg || Date.now() - asked < 60000) return;
+    asked = Date.now(); reg.update().catch(() => {});
+  });
 }
 resumeWipes();
 }
