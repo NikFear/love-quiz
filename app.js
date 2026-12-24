@@ -88,8 +88,8 @@ function closeRoom() { if (room) { room.links.forEach(L => L.close()); room.link
 function leaveRoom() {
   if (!room) return;
   // прибираємо свій збережений стан з брокера (порожнє retained-повідомлення)
-  for (const id of [me.id, ...aliases().yes]) room.links.forEach(L => L.publish(room.base + '/' + id, new Uint8Array(0)));
-  closeRoom();
+  const topics = [me.id, ...aliases().yes].map(id => room.base + '/' + id);
+  room.links.forEach(L => L.wipe(topics)); // саме закриє з'єднання, коли зітре
   store.del('md:r:' + room.code); store.del(aliasKey(room.code)); store.del('md:cur');
   room = null; S = null;
   updateNet();
@@ -154,6 +154,7 @@ async function doPublish() {
     }
     if (hi) mine.unshift(hi);
     const bytes = await seal(r.key, { v: 1, env: mine });
+    if (room !== r) return; // поки шифрували, з пари вже вийшли
     let sent = false;
     for (const L of r.links) sent = L.publish(r.base + '/' + me.id, bytes) || sent;
     if (sent && room === r) r.pending = false;
@@ -171,7 +172,7 @@ function pkt(head, body) {
   return cat([head], v, body);
 }
 function mqttLink(url, filter, onMsg, onState) {
-  let ws = null, ping = 0, timer = 0, tries = 0, up = false, closed = false, buf = new Uint8Array(0);
+  let ws = null, ping = 0, timer = 0, tries = 0, up = false, closed = false, heard = true, onUp = null, buf = new Uint8Array(0);
   function drop() {
     clearInterval(ping);
     if (ws) { ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null; try { ws.close(); } catch {} ws = null; }
@@ -184,8 +185,10 @@ function mqttLink(url, filter, onMsg, onState) {
     if (closed) return;
     try { ws = new WebSocket(url, ['mqtt']); } catch { retry(); return; }
     ws.binaryType = 'arraybuffer';
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (!up) { drop(); retry(); } }, 10000); // сервер не відповів
     ws.onopen = () => ws.send(pkt(0x10, cat(mstr('MQTT'), [4, 2, 0, 60], mstr('md' + rnd(14)))));
-    ws.onmessage = ev => { buf = cat(buf, new Uint8Array(ev.data)); parse(); };
+    ws.onmessage = ev => { heard = true; buf = cat(buf, new Uint8Array(ev.data)); parse(); };
     ws.onclose = ws.onerror = () => { drop(); retry(); };
   }
   function parse() {
@@ -198,9 +201,15 @@ function mqttLink(url, filter, onMsg, onState) {
       const type = head >> 4;
       if (type === 2) { // CONNACK
         if (body[1] !== 0) { drop(); retry(); return; }
-        tries = 0; up = true;
+        clearTimeout(timer); tries = 0; up = true;
+        if (onUp) { onUp(); return; }
         ws.send(pkt(0x82, cat([0, 1], mstr(filter), [0]))); // SUBSCRIBE
-        ping = setInterval(() => { try { if (ws) ws.send(new Uint8Array([0xc0, 0])); } catch {} }, 30000);
+        heard = true;
+        ping = setInterval(() => {
+          if (!heard) { drop(); retry(); return; } // на минулий ping ніхто не відповів
+          heard = false;
+          try { ws.send(new Uint8Array([0xc0, 0])); } catch {}
+        }, 15000);
         onState();
       } else if (type === 3) { // PUBLISH
         const tl = (body[0] << 8) | body[1];
@@ -211,11 +220,17 @@ function mqttLink(url, filter, onMsg, onState) {
     }
   }
   open();
+  const publish = (topic, bytes) => { if (!up || !ws) return false; try { ws.send(pkt(0x31, cat(mstr(topic), bytes))); return true; } catch { return false; } };
+  const close = () => { closed = true; clearTimeout(timer); try { if (ws && up) ws.send(new Uint8Array([0xe0, 0])); } catch {} drop(); };
   return {
     get up() { return up; },
-    publish(topic, bytes) { if (!up || !ws) return false; try { ws.send(pkt(0x31, cat(mstr(topic), bytes))); return true; } catch { return false; } },
+    publish, close,
+    // стерти збережене з брокера й закритись; якщо зв'язку ще нема — дочекатись його
+    wipe(topics) {
+      onUp = () => { topics.forEach(t => publish(t, new Uint8Array(0))); close(); };
+      if (up) onUp(); else setTimeout(close, 60000);
+    },
     restart() { if (closed) return; tries = 0; clearTimeout(timer); open(); },
-    close() { closed = true; clearTimeout(timer); try { if (ws && up) ws.send(new Uint8Array([0xe0, 0])); } catch {} drop(); },
   };
 }
 
@@ -306,6 +321,28 @@ function stats(R) {
   st.done = st.mine === st.n && st.theirs === st.n;
   return st;
 }
+// Обоє могли натиснути «Почати» й опинитися в різних раундах. Спільним вважаємо
+// найновіший: на обох телефонах він однаковий, тож назустріч ніхто не розминеться.
+function togetherRound(R) { // куди перейти з раунду R, щоб грати разом
+  const T = current();
+  if (!T || !S.partner || T.by !== S.partner) return null;
+  const st = stats(T);
+  if (st.mine >= st.n) return null;
+  return !R || (T.id !== R.id && stats(R).theirs === 0) ? T : null;
+}
+function partnerElsewhere(R) { // я в спільному раунді, а партнер ще у своєму
+  return R === current() && R.by === me.id && stats(R).theirs === 0
+    && S.list.some(x => x !== R && x.by === S.partner && stats(x).theirs < x.qs.length);
+}
+function togetherCard(R) {
+  const T = togetherRound(R), pn = esc(pName());
+  if (T) return `<div class="card"><h2>${R ? `${pn} — в іншому раунді` : `${pn} вже чекає в раунді`}</h2>
+    <p>${R ? 'Зараз у вас різні питання, тому відповідей не видно. Те, що вже є тут, збережеться.' : `${modeName(T.mode)} · ${qCount(T.qs.length)}. Якщо почати ще один, питання у вас будуть різні.`}</p>
+    <button class="btn sun" data-act="play" data-r="${esc(T.id)}">Грати разом</button></div>`;
+  if (R && partnerElsewhere(R)) return `<div class="card"><h2>${pn} — в іншому раунді</h2>
+    <p>На телефоні партнера вже є кнопка «Грати разом»: після натискання питання стануть спільними.</p></div>`;
+  return '';
+}
 function verdict(R, p) {
   if (R.mode === 'know') return p >= 85 ? 'Знаєте одне одного напам\'ять' : p >= 65 ? 'Дуже добре знаєте одне одного' : p >= 45 ? 'Ще є що відкривати' : 'Попереду стільки відкриттів';
   return p >= 90 ? 'Одна душа на двох' : p >= 75 ? 'Дуже схожі — аж підозріло' : p >= 55 ? 'Спільного багато, а сюрпризи теж є' : p >= 35 ? 'Протилежності притягуються' : 'Вам точно не нудно разом';
@@ -386,7 +423,7 @@ function render() {
 }
 function refresh() {
   // нові дані від партнера: перемальовуємо лише екрани без полів вводу
-  if (['room', 'play', 'results'].includes(ui.screen)) render(); else updateNet();
+  if (['room', 'setup', 'play', 'results'].includes(ui.screen)) render(); else updateNet();
 }
 
 const views = {
@@ -444,12 +481,12 @@ const views = {
         <button class="btn ${myLeft ? 'ghost' : ''}" data-act="results" data-r="${esc(R.id)}">${st.done ? `Результат: ${st.score}%` : 'Відповіді й результат'}</button>
       </div>`;
     }
-    html += `<button class="btn sun" data-act="setup">${R ? 'Новий раунд' : 'Обрати питання і почати'}</button>`;
-    const past = S.list.slice(0, -1).filter(x => stats(x).both).reverse();
+    html += `<button class="btn ${R && !stats(R).done ? 'ghost' : 'sun'}" data-act="setup">${R ? 'Новий раунд' : 'Обрати питання і почати'}</button>`;
+    const past = S.list.slice(0, -1).filter(x => { const st = stats(x); return st.mine || st.theirs; }).reverse();
     if (past.length) {
       html += `<div class="card"><h2>Ваші раунди</h2>${past.map(x => {
         const st = stats(x);
-        return `<button class="hist" data-act="results" data-r="${esc(x.id)}"><span>${esc(fmtDate(x.ts))}<small>${modeName(x.mode)} · ${qCount(st.n)}${st.done ? '' : ' · не завершено'}</small></span><b>${st.score}%</b></button>`;
+        return `<button class="hist" data-act="results" data-r="${esc(x.id)}"><span>${esc(fmtDate(x.ts))}<small>${modeName(x.mode)} · ${qCount(st.n)}${st.done ? '' : ' · не завершено'}</small></span><b>${st.both ? st.score + '%' : '…'}</b></button>`;
       }).join('')}</div>`;
     }
     return html + links;
@@ -463,6 +500,7 @@ const views = {
     const total = cats.filter(c => s.cats.includes(c[0])).reduce((t, c) => t + c[2], 0);
     return `<button class="back" data-act="home">← До пари</button>
       <h1>Новий раунд</h1>
+      ${togetherCard(null)}
       <div class="card">
         <h2>Режим</h2>
         <div class="seg">
@@ -493,6 +531,7 @@ const views = {
     const ready = ui.sel.a != null && (!know || ui.sel.g != null);
     return `<div class="playtop"><button class="back" data-act="home">← До пари</button><span>${i + 1} з ${st.n}</span></div>
       <div class="bar top-bar"><i style="width:${pctW(i, st.n)}"></i></div>
+      ${togetherCard(R)}
       <div class="card">
         <p class="cat">${esc(catName(q.c))}</p>
         <h2 class="qt">${esc(q.q)}</h2>
@@ -517,6 +556,7 @@ const views = {
       ${st.both ? `<p class="big">${st.score}%</p><h1>${esc(verdict(R, st.score))}</h1>` : `<h1>Чекаємо відповіді</h1>`}
       ${st.done ? '' : `<p class="lead">${st.mine < st.n ? `Тобі лишилось ${qCount(st.n - st.mine)}. ` : ''}${st.theirs < st.n ? `${pn}: ${st.theirs} з ${st.n}. Результат оновиться сам.` : ''}</p>`}
       </section>`;
+    html += togetherCard(R);
     if (st.mine < st.n) html += `<button class="btn sun" data-act="play" data-r="${esc(R.id)}">Відповідати далі</button>`;
     if (R.mode === 'know' && st.both) {
       html += `<div class="card"><h2>Хто кого краще знає</h2>
@@ -579,6 +619,7 @@ function reveal(R, i, st) {
   }
   return `<div class="playtop"><button class="back" data-act="home">← До пари</button><span>${i + 1} з ${st.n}</span></div>
     <div class="bar top-bar"><i style="width:${pctW(i + 1, st.n)}"></i></div>
+    ${togetherCard(R)}
     <div class="card">
       <p class="cat">${esc(catName(q.c))}</p>
       <h2 class="qt">${esc(q.q)}</h2>
