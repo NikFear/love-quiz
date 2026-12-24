@@ -1,0 +1,696 @@
+// «Ми двоє» — гра для пари. Два телефони обмінюються зашифрованими
+// повідомленнями через безкоштовні публічні MQTT-брокери (без реєстрації).
+// Ключ шифрування виводиться з коду пари, тож брокер бачить лише шум.
+{
+'use strict';
+
+const BANK = window.BANK || {};
+const BROKERS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
+const SALT = 'my-dvoye-v1';
+const ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
+const app = document.getElementById('app');
+const net = document.getElementById('net');
+
+// ---------- дрібниці ----------
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
+};
+const rnd = (n, abc = 'abcdefghijkmnpqrstuvwxyz23456789') => [...crypto.getRandomValues(new Uint8Array(n))].map(x => abc[x % abc.length]).join('');
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const pctW = (x, n) => (n ? Math.round(100 * x / n) : 0) + '%';
+const fmtDate = ts => new Date(ts).toLocaleDateString('uk-UA', { day: 'numeric', month: 'long' });
+const appUrl = () => location.origin + location.pathname;
+const qWord = n => ((n % 10 === 1 && n % 100 !== 11) || ([2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100)) ? 'питання' : 'питань');
+const qCount = n => n + ' ' + qWord(n);
+
+let me = store.get('md:me', null);
+if (!me || typeof me.id !== 'string') { me = { id: rnd(12), name: '' }; store.set('md:me', me); }
+
+// ---------- шифрування ----------
+const te = new TextEncoder(), td = new TextDecoder();
+async function keyFor(code) {
+  const base = await crypto.subtle.importKey('raw', te.encode(code), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: te.encode(SALT), iterations: 120000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function topicFor(code) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(SALT + '|topic|' + code)));
+  return 'mydvoye/v1/' + [...h.slice(0, 16)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+async function seal(key, obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, te.encode(JSON.stringify(obj))));
+  const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
+  return out;
+}
+async function unseal(key, u) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.slice(0, 12) }, key, u.slice(12));
+  return JSON.parse(td.decode(pt));
+}
+
+// ---------- пара (кімната) і зв'язок ----------
+// Кожен телефон публікує на брокер ОДНЕ «збережене» (retained) повідомлення —
+// увесь свій стан (ім'я, створені раунди, відповіді), зашифрований.
+// Підписка на всі такі повідомлення пари дає повну картину, навіть якщо
+// партнер заходить через тиждень. Два брокери одночасно — для надійності.
+let room = null;   // { code, base, key, env[], seen, links[], pending }
+let S = null;      // стан, зібраний з усіх повідомлень
+
+const okEnv = e => !!e && typeof e === 'object' && typeof e.u === 'string' && typeof e.p === 'string' && typeof e.t === 'string' && Number.isFinite(e.ts);
+
+async function openRoom(code) {
+  closeRoom();
+  const saved = store.get('md:r:' + code, {});
+  const r = {
+    code, base: await topicFor(code), key: await keyFor(code),
+    env: Array.isArray(saved.env) ? saved.env.filter(okEnv) : [], pending: true, links: [],
+  };
+  r.seen = new Set(r.env.map(e => e.u));
+  room = r;
+  store.set('md:cur', code);
+  build();
+  const onState = () => { if (room !== r) return; if (r.links.some(L => L.up)) publishMine(); updateNet(); };
+  r.links = BROKERS.map(url => mqttLink(url, r.base + '/+', (t, b) => receive(r, t, b), onState));
+}
+function saveRoom() { if (room) store.set('md:r:' + room.code, { env: room.env.slice(-3000) }); }
+function closeRoom() { if (room) { room.links.forEach(L => L.close()); room.links = []; } }
+function leaveRoom() {
+  if (!room) return;
+  // прибираємо свій збережений стан з брокера (порожнє retained-повідомлення)
+  room.links.forEach(L => L.publish(room.base + '/' + me.id, new Uint8Array(0)));
+  closeRoom();
+  store.del('md:r:' + room.code); store.del('md:cur');
+  room = null; S = null;
+  updateNet();
+}
+const isOnline = () => !!room && room.links.some(L => L.up);
+function updateNet() {
+  if (!room) { net.textContent = ''; net.className = 'net'; return; }
+  const on = isOnline();
+  net.textContent = on ? (room.pending ? 'надсилаю…' : "на зв'язку") : room.pending ? 'офлайн, надішлю пізніше' : "немає зв'язку";
+  net.className = 'net ' + (on ? 'on' : 'off');
+}
+// Телефон «засинає» і тихо рве з'єднання — після паузи підключаємось наново.
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+  if (room && Date.now() - hiddenAt > 15000) room.links.forEach(L => L.restart());
+});
+addEventListener('online', () => { if (room) room.links.forEach(L => L.restart()); });
+
+async function receive(r, topic, bytes) {
+  const who = topic.slice(r.base.length + 1);
+  if (!who || !bytes.length) return;
+  let data;
+  try { data = await unseal(r.key, bytes); } catch { return; } // чуже або пошкоджене
+  if (!data || !Array.isArray(data.env)) return;
+  let changed = false;
+  for (const e of data.env) {
+    if (!okEnv(e) || e.p !== who || r.seen.has(e.u)) continue;
+    r.seen.add(e.u); r.env.push(e); changed = true;
+    if (e.t === 'round' && Array.isArray(e.qs)) markUsed(e.qs.map(q => q && q.id).filter(x => typeof x === 'string'));
+  }
+  if (changed && room === r) {
+    r.env.sort((a, b) => a.ts - b.ts);
+    saveRoom(); build(); refresh();
+  }
+}
+
+function send(e) {
+  if (!room) return;
+  Object.assign(e, { u: rnd(14), p: me.id, n: me.name, ts: Date.now() });
+  room.seen.add(e.u); room.env.push(e); room.pending = true;
+  if (e.t === 'round') markUsed(e.qs.map(q => q.id).filter(Boolean));
+  saveRoom(); build(); updateNet();
+  publishMine();
+}
+
+let pubT = 0, pubBusy = false;
+function publishMine() { clearTimeout(pubT); pubT = setTimeout(doPublish, 250); }
+async function doPublish() {
+  const r = room;
+  if (!r) return;
+  if (pubBusy) { publishMine(); return; }
+  pubBusy = true;
+  try {
+    const keep = new Set(S.list.slice(-15).map(R => R.id)); // останні 15 раундів
+    let hi = null;
+    const mine = [];
+    for (const e of r.env) {
+      if (e.p !== me.id) continue;
+      if (e.t === 'hi') hi = e;
+      else if ((e.t === 'round' || e.t === 'ans') && keep.has(e.r)) mine.push(e);
+    }
+    if (hi) mine.unshift(hi);
+    const bytes = await seal(r.key, { v: 1, env: mine });
+    let sent = false;
+    for (const L of r.links) sent = L.publish(r.base + '/' + me.id, bytes) || sent;
+    if (sent && room === r) r.pending = false;
+  } catch { /* спробуємо при наступному підключенні */ }
+  finally { pubBusy = false; updateNet(); }
+}
+
+// Мінімальний клієнт MQTT 3.1.1 поверх WebSocket (QoS 0, retained).
+const cat = (...parts) => { const o = new Uint8Array(parts.reduce((t, p) => t + p.length, 0)); let k = 0; for (const p of parts) { o.set(p, k); k += p.length; } return o; };
+const mstr = s => { const b = te.encode(s); return cat([b.length >> 8, b.length & 255], b); };
+function pkt(head, body) {
+  const v = [];
+  let n = body.length;
+  do { let d = n % 128; n = Math.floor(n / 128); if (n) d |= 128; v.push(d); } while (n);
+  return cat([head], v, body);
+}
+function mqttLink(url, filter, onMsg, onState) {
+  let ws = null, ping = 0, timer = 0, tries = 0, up = false, closed = false, buf = new Uint8Array(0);
+  function drop() {
+    clearInterval(ping);
+    if (ws) { ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null; try { ws.close(); } catch {} ws = null; }
+    buf = new Uint8Array(0);
+    if (up) { up = false; onState(); }
+  }
+  function retry() { clearTimeout(timer); if (!closed) timer = setTimeout(open, Math.min(30000, 1500 * 2 ** tries++)); }
+  function open() {
+    drop();
+    if (closed) return;
+    try { ws = new WebSocket(url, ['mqtt']); } catch { retry(); return; }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => ws.send(pkt(0x10, cat(mstr('MQTT'), [4, 2, 0, 60], mstr('md' + rnd(14)))));
+    ws.onmessage = ev => { buf = cat(buf, new Uint8Array(ev.data)); parse(); };
+    ws.onclose = ws.onerror = () => { drop(); retry(); };
+  }
+  function parse() {
+    while (buf.length >= 2) {
+      let len = 0, mul = 1, i = 1, b;
+      do { if (i >= buf.length) return; b = buf[i++]; len += (b & 127) * mul; mul *= 128; } while (b & 128);
+      if (buf.length < i + len) return;
+      const head = buf[0], body = buf.slice(i, i + len);
+      buf = buf.slice(i + len);
+      const type = head >> 4;
+      if (type === 2) { // CONNACK
+        if (body[1] !== 0) { drop(); retry(); return; }
+        tries = 0; up = true;
+        ws.send(pkt(0x82, cat([0, 1], mstr(filter), [0]))); // SUBSCRIBE
+        ping = setInterval(() => { try { if (ws) ws.send(new Uint8Array([0xc0, 0])); } catch {} }, 30000);
+        onState();
+      } else if (type === 3) { // PUBLISH
+        const tl = (body[0] << 8) | body[1];
+        let p = 2 + tl;
+        if ((head >> 1) & 3) p += 2;
+        onMsg(td.decode(body.subarray(2, 2 + tl)), body.slice(p));
+      }
+    }
+  }
+  open();
+  return {
+    get up() { return up; },
+    publish(topic, bytes) { if (!up || !ws) return false; try { ws.send(pkt(0x31, cat(mstr(topic), bytes))); return true; } catch { return false; } },
+    restart() { if (closed) return; tries = 0; clearTimeout(timer); open(); },
+    close() { closed = true; clearTimeout(timer); try { if (ws && up) ws.send(new Uint8Array([0xe0, 0])); } catch {} drop(); },
+  };
+}
+
+// ---------- стан гри ----------
+function cleanQ(x) {
+  if (!x || typeof x.q !== 'string' || !x.q.trim()) return null;
+  const q = { q: x.q.slice(0, 200), c: typeof x.c === 'string' ? x.c.slice(0, 40) : '', id: typeof x.id === 'string' ? x.id.slice(0, 60) : '' };
+  if (x.w) return { ...q, w: 1 };
+  if (!Array.isArray(x.o)) return null;
+  const o = x.o.filter(s => typeof s === 'string' && s.trim()).map(s => s.slice(0, 120)).slice(0, 5);
+  return o.length >= 2 ? { ...q, o } : null;
+}
+function build() {
+  S = { players: {}, order: [], rounds: {}, list: [], partner: null };
+  if (!room) return;
+  for (const e of room.env) {
+    if (!S.players[e.p]) { S.players[e.p] = { name: '' }; S.order.push(e.p); }
+    if (typeof e.n === 'string' && e.n.trim()) S.players[e.p].name = e.n.trim().slice(0, 30);
+    if (e.t === 'round' && typeof e.r === 'string' && !S.rounds[e.r] && Array.isArray(e.qs)) {
+      const qs = e.qs.map(cleanQ).filter(Boolean);
+      if (qs.length) {
+        const R = { id: e.r, by: e.p, mode: e.m === 'know' ? 'know' : 'same', qs, ts: e.ts, ans: {} };
+        S.rounds[e.r] = R; S.list.push(R);
+      }
+    }
+  }
+  S.partner = S.order.find(id => id !== me.id) || null;
+  for (const e of room.env) {
+    if (e.t !== 'ans') continue;
+    const R = S.rounds[e.r];
+    if (!R || (e.p !== me.id && e.p !== S.partner)) continue;
+    const q = Number.isInteger(e.i) ? R.qs[e.i] : null;
+    if (!q) continue;
+    const max = q.w ? 3 : q.o.length;
+    if (!(Number.isInteger(e.a) && e.a >= 0 && e.a < max)) continue;
+    const g = !q.w && Number.isInteger(e.g) && e.g >= 0 && e.g < max ? e.g : null;
+    const A = R.ans[e.p] ||= {};
+    if (!A[e.i]) A[e.i] = { a: e.a, g };
+  }
+}
+const pName = () => (S && S.partner && S.players[S.partner]?.name) || 'Партнер';
+const nameOf = id => id === me.id ? (me.name || 'Ти') : pName();
+const current = () => (S && S.list.length ? S.list[S.list.length - 1] : null);
+const roundById = id => (S && S.rounds[id]) || null;
+const catName = c => (c === 'mine' ? 'Свої питання' : BANK[c]?.name || '');
+const modeName = m => (m === 'know' ? 'Чи знаєш ти мене' : 'Наскільки ми схожі');
+function myNext(R) { const A = R.ans[me.id] || {}; for (let i = 0; i < R.qs.length; i++) if (!A[i]) return i; return -1; }
+function absWho(author, a) { return a === 2 ? 'both' : a === 0 ? author : (author === me.id ? S.partner : me.id); }
+function label(q, a, author) {
+  if (a == null) return '—';
+  if (q.w) { const x = absWho(author, a); return x === 'both' ? 'Обоє однаково' : nameOf(x); }
+  return q.o[a] ?? '—';
+}
+function isMatch(q, a, b) { return q.w ? absWho(me.id, a.a) === absWho(S.partner, b.a) : a.a === b.a; }
+function stats(R) {
+  const A = R.ans[me.id] || {}, B = (S.partner && R.ans[S.partner]) || {};
+  const st = { n: R.qs.length, mine: Object.keys(A).length, theirs: Object.keys(B).length, both: 0, same: 0, iG: 0, iOk: 0, tG: 0, tOk: 0 };
+  R.qs.forEach((q, i) => {
+    const a = A[i], b = B[i];
+    if (!a || !b) return;
+    st.both++;
+    if (isMatch(q, a, b)) st.same++;
+    if (R.mode === 'know' && !q.w) {
+      if (a.g != null) { st.iG++; if (a.g === b.a) st.iOk++; }
+      if (b.g != null) { st.tG++; if (b.g === a.a) st.tOk++; }
+    }
+  });
+  const p = (x, n) => (n ? Math.round(100 * x / n) : 0);
+  st.pct = p(st.same, st.both);
+  st.iPct = p(st.iOk, st.iG);
+  st.tPct = p(st.tOk, st.tG);
+  st.score = R.mode === 'know' && st.iG + st.tG ? p(st.iOk + st.tOk, st.iG + st.tG) : st.pct;
+  st.done = st.mine === st.n && st.theirs === st.n;
+  return st;
+}
+function verdict(R, p) {
+  if (R.mode === 'know') return p >= 85 ? 'Знаєте одне одного напам\'ять' : p >= 65 ? 'Дуже добре знаєте одне одного' : p >= 45 ? 'Ще є що відкривати' : 'Попереду стільки відкриттів';
+  return p >= 90 ? 'Одна душа на двох' : p >= 75 ? 'Дуже схожі — аж підозріло' : p >= 55 ? 'Спільного багато, а сюрпризи теж є' : p >= 35 ? 'Протилежності притягуються' : 'Вам точно не нудно разом';
+}
+
+// ---------- банк і свої питання ----------
+const custom = () => { const c = store.get('md:custom', []); return Array.isArray(c) ? c : []; };
+function markUsed(ids) { if (!ids.length) return; const used = store.get('md:used', []); store.set('md:used', [...(Array.isArray(used) ? used : []), ...ids].slice(-400)); }
+function pick(cats, n) {
+  const used = new Set(store.get('md:used', []));
+  const pool = [];
+  for (const c of cats) {
+    const cat = BANK[c];
+    if (!cat) continue;
+    cat.qs.forEach((x, k) => pool.push(typeof x === 'string' ? { id: c + ':' + k, c, q: x, w: 1 } : { id: c + ':' + k, c, q: x[0], o: x.slice(1) }));
+  }
+  shuffle(pool);
+  pool.sort((a, b) => used.has(a.id) - used.has(b.id)); // спершу ще не зіграні
+  let out = cats.includes('mine') ? shuffle(custom().map(x => ({ id: 'mine:' + x.id, c: 'mine', q: x.q, ...(x.w ? { w: 1 } : { o: x.o }) }))).slice(0, n) : [];
+  out = shuffle(out.concat(pool.slice(0, n - out.length)));
+  return out;
+}
+
+// ---------- картинка: два серця ----------
+const HP = 'M50 90C22 70 4 52 4 32 4 17 16 6 30 6c9 0 16 5 20 13C54 11 61 6 70 6c14 0 26 11 26 26 0 20-18 38-46 58z';
+function heartChar(cls, x, fill, blush, look, d) {
+  const e = look * 3;
+  return `<g class="${cls}" style="transform:translateX(${d}px)"><g transform="translate(${x} 22) scale(1.18)">
+    <path d="${HP}" fill="${fill}" stroke="#2b0a16" stroke-width="3.2" stroke-linejoin="round"/>
+    <ellipse cx="${36 + e}" cy="40" rx="5.5" ry="7" fill="#2b0a16"/><ellipse cx="${64 + e}" cy="40" rx="5.5" ry="7" fill="#2b0a16"/>
+    <circle cx="${38 + e}" cy="37" r="2.1" fill="#fff"/><circle cx="${66 + e}" cy="37" r="2.1" fill="#fff"/>
+    <ellipse cx="${25 + e}" cy="55" rx="7" ry="4" fill="${blush}"/><ellipse cx="${75 + e}" cy="55" rx="7" ry="4" fill="${blush}"/>
+    <path d="M${42 + e} 55q8 8 16 0" fill="none" stroke="#2b0a16" stroke-width="3.2" stroke-linecap="round"/>
+  </g></g>`;
+}
+function scene(d = 0, pop = true) {
+  // d — наскільки серця розійшлися (0 — разом)
+  return `<svg class="scene" viewBox="0 0 360 160" role="img" aria-label="Два серця-персонажі">
+    ${pop ? `<g class="pop"><path d="${HP}" transform="translate(167 0) scale(.26)" fill="#ff8fb1" stroke="#2b0a16" stroke-width="9"/></g>` : ''}
+    ${heartChar('L', 66, '#ff8fb1', '#ff5c8a', 1, -d)}
+    ${heartChar('R', 176, '#ffcf3f', '#ff8a6b', -1, d)}
+  </svg>`;
+}
+function settleScene(d) {
+  const L = app.querySelector('.scene .L'), R = app.querySelector('.scene .R');
+  if (!L || !R) return;
+  requestAnimationFrame(() => requestAnimationFrame(() => { L.style.transform = `translateX(${-d}px)`; R.style.transform = `translateX(${d}px)`; }));
+}
+
+// ---------- екрани ----------
+const ui = {
+  screen: 'start', rid: null, sel: { a: null, g: null }, reveal: null, leaving: false, animate: false,
+  setup: (() => { const s = store.get('md:setup', null); return s && Array.isArray(s.cats) ? s : { mode: 'same', cats: ['quick', 'taste', 'us', 'who'], n: 15 }; })(),
+};
+
+function go(screen, extra = {}, push = true) {
+  Object.assign(ui, { screen }, extra);
+  if (push) try { history.pushState({ s: screen, rid: ui.rid }, ''); } catch {}
+  render();
+  scrollTo(0, 0);
+}
+addEventListener('popstate', ev => {
+  const st = ev.state || {};
+  let s = st.s || (room ? 'room' : 'start');
+  if (!room && s !== 'start') s = 'start';
+  ui.screen = s; ui.rid = st.rid || ui.rid; ui.reveal = null; ui.leaving = false;
+  render();
+});
+
+function render() {
+  updateNet();
+  if (!room && ui.screen !== 'start') ui.screen = 'start';
+  const v = views[ui.screen] || views.start;
+  app.innerHTML = v();
+  after[ui.screen]?.();
+}
+function refresh() {
+  // нові дані від партнера: перемальовуємо лише екрани без полів вводу
+  if (['room', 'play', 'results'].includes(ui.screen)) render(); else updateNet();
+}
+
+const views = {
+  start() {
+    const code = (new URLSearchParams(location.search).get('c') || '').toUpperCase();
+    return `<section class="hero">${scene(0)}
+      <h1>Наскільки ви схожі?</h1>
+      <p class="lead">Гра для пари: кожен відповідає на своєму телефоні, а потім ви бачите відповіді одне одного.</p></section>
+      <form class="card" id="startForm" novalidate>
+        <label for="nm">Як тебе звати?</label>
+        <input id="nm" maxlength="30" autocomplete="given-name" enterkeyhint="next" value="${esc(me.name)}" placeholder="Ім'я">
+        <button class="btn" type="button" data-act="create">Створити пару</button>
+        <p class="or">або, якщо партнер уже створив</p>
+        <label for="cd">Код від партнера</label>
+        <input id="cd" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" value="${esc(CODE_RE.test(code) ? code : '')}" placeholder="K7M2QX">
+        <button class="btn ghost" type="submit">Приєднатися</button>
+        <p class="err" id="er" role="alert"></p>
+      </form>
+      <p class="note">Без реєстрації, реклами і платних питань. Відповіді шифруються кодом вашої пари.</p>`;
+  },
+
+  room() {
+    const R = current();
+    let html = `<section class="hero sm">${scene(S.partner ? 0 : 34, !!S.partner)}
+      <h1>${esc(me.name || 'Ти')} + ${S.partner ? esc(pName()) : '?'}</h1></section>`;
+    if (!S.partner) {
+      html += `<div class="card"><h2>Надішли код партнеру</h2>
+        <div class="code" aria-label="Код пари">${esc(room.code)}</div>
+        <button class="btn sun" data-act="invite">Поділитися запрошенням</button>
+        <p class="mute">Партнер відкриває «Ми двоє», пише своє ім'я і цей код. Починати можна вже зараз — твої відповіді дочекаються.</p></div>`;
+    }
+    if (R) {
+      const st = stats(R);
+      const myLeft = st.mine < st.n;
+      html += `<div class="card"><h2>${st.done ? 'Останній раунд' : 'Поточний раунд'}</h2>
+        <p class="mute">${modeName(R.mode)} · ${qCount(st.n)} · ${esc(fmtDate(R.ts))}</p>
+        <div class="row"><span class="who">${esc(me.name || 'Ти')}</span><div class="bar"><i style="width:${pctW(st.mine, st.n)}"></i></div><span class="num">${st.mine}/${st.n}</span></div>
+        <div class="row"><span class="who">${esc(pName())}</span><div class="bar sun"><i style="width:${pctW(st.theirs, st.n)}"></i></div><span class="num">${st.theirs}/${st.n}</span></div>
+        ${myLeft ? `<button class="btn" data-act="play" data-r="${esc(R.id)}">${st.mine ? 'Продовжити' : 'Грати'}</button>` : ''}
+        <button class="btn ${myLeft ? 'ghost' : ''}" data-act="results" data-r="${esc(R.id)}">${st.done ? `Результат: ${st.score}%` : 'Відповіді й результат'}</button>
+      </div>`;
+    }
+    html += `<button class="btn sun" data-act="setup">${R ? 'Новий раунд' : 'Обрати питання і почати'}</button>`;
+    const past = S.list.slice(0, -1).filter(x => stats(x).both).reverse();
+    if (past.length) {
+      html += `<div class="card"><h2>Ваші раунди</h2>${past.map(x => {
+        const st = stats(x);
+        return `<button class="hist" data-act="results" data-r="${esc(x.id)}"><span>${esc(fmtDate(x.ts))}<small>${modeName(x.mode)} · ${qCount(st.n)}${st.done ? '' : ' · не завершено'}</small></span><b>${st.score}%</b></button>`;
+      }).join('')}</div>`;
+    }
+    html += `<nav class="links">
+      <button data-act="custom">Свої питання (${custom().length})</button>
+      <button data-act="invite">Код пари: ${esc(room.code)}</button>
+      <button data-act="leave">${ui.leaving ? 'Точно вийти? Історія зникне з цього телефона' : 'Вийти з пари'}</button></nav>`;
+    return html;
+  },
+
+  setup() {
+    const s = ui.setup;
+    const cats = Object.keys(BANK).map(k => [k, BANK[k].name, BANK[k].qs.length]);
+    const mine = custom().length;
+    if (mine) cats.push(['mine', 'Свої питання', mine]);
+    const total = cats.filter(c => s.cats.includes(c[0])).reduce((t, c) => t + c[2], 0);
+    return `<button class="back" data-act="home">← До пари</button>
+      <h1>Новий раунд</h1>
+      <div class="card">
+        <h2>Режим</h2>
+        <div class="seg">
+          <button class="${s.mode === 'same' ? 'on' : ''}" data-act="mode" data-v="same" aria-pressed="${s.mode === 'same'}"><b>Наскільки ми схожі</b><span>Кожен відповідає про себе</span></button>
+          <button class="${s.mode === 'know' ? 'on' : ''}" data-act="mode" data-v="know" aria-pressed="${s.mode === 'know'}"><b>Чи знаєш ти мене</b><span>Про себе + вгадати відповідь партнера</span></button>
+        </div>
+        <h2>Теми</h2>
+        <div class="chips">${cats.map(([k, n, c]) => `<button class="chip ${s.cats.includes(k) ? 'on' : ''}" data-act="cat" data-v="${k}" aria-pressed="${s.cats.includes(k)}">${esc(n)} <small>${c}</small></button>`).join('')}</div>
+        <h2>Скільки питань</h2>
+        <div class="chips">${[10, 15, 20, 30].map(n => `<button class="chip ${s.n === n ? 'on' : ''}" data-act="count" data-v="${n}" aria-pressed="${s.n === n}">${n}</button>`).join('')}</div>
+        <button class="btn" data-act="start" ${total ? '' : 'disabled'}>Почати раунд</button>
+        <p class="mute">${total ? `У вибраних темах ${qCount(total)}. Ті, що вже були, потраплять у кінці черги.` : 'Обери хоча б одну тему.'}</p>
+      </div>`;
+  },
+
+  play() {
+    const R = roundById(ui.rid) || current();
+    if (!R) return views.room();
+    ui.rid = R.id;
+    const st = stats(R);
+    if (ui.reveal != null) return reveal(R, ui.reveal, st);
+    const i = myNext(R);
+    if (i < 0) { ui.screen = 'results'; ui.animate = true; return views.results(); }
+    const q = R.qs[i];
+    const know = R.mode === 'know' && !q.w;
+    const opts = q.w ? ['Я', pName(), 'Обоє однаково'] : q.o;
+    const ob = (kind, sel) => opts.map((o, k) => `<button class="opt ${kind === 'g' ? 'g' : ''} ${sel === k ? 'on' : ''}" data-act="pick" data-k="${kind}" data-v="${k}" aria-pressed="${sel === k}">${esc(o)}</button>`).join('');
+    const ready = ui.sel.a != null && (!know || ui.sel.g != null);
+    return `<div class="playtop"><button class="back" data-act="home">← До пари</button><span>${i + 1} з ${st.n}</span></div>
+      <div class="bar top-bar"><i style="width:${pctW(i, st.n)}"></i></div>
+      <div class="card">
+        <p class="cat">${esc(catName(q.c))}</p>
+        <h2 class="qt">${esc(q.q)}</h2>
+        ${know ? '<p class="step">Твоя відповідь</p>' : ''}
+        ${ob('a', ui.sel.a)}
+        ${know ? `<p class="step">А що обере ${esc(pName())}?</p>${ob('g', ui.sel.g)}` : ''}
+        <button class="btn" data-act="answer" data-i="${i}" ${ready ? '' : 'disabled'}>Відповісти</button>
+      </div>
+      <p class="note">${esc(pName())}: ${st.theirs} з ${st.n} відповідей</p>`;
+  },
+
+  results() {
+    const R = roundById(ui.rid) || current();
+    if (!R) return views.room();
+    ui.rid = R.id;
+    const st = stats(R);
+    const d = Math.round((100 - st.score) * 0.62);
+    const A = R.ans[me.id] || {}, B = (S.partner && R.ans[S.partner]) || {};
+    const mn = esc(me.name || 'Ти'), pn = esc(pName());
+    let html = `<button class="back" data-act="home">← До пари</button>
+      <section class="hero">${scene(ui.animate ? 70 : d, st.score >= 75 && st.both > 0)}
+      ${st.both ? `<p class="big">${st.score}%</p><h1>${esc(verdict(R, st.score))}</h1>` : `<h1>Чекаємо відповіді</h1>`}
+      ${st.done ? '' : `<p class="lead">${st.mine < st.n ? `Тобі лишилось ${qCount(st.n - st.mine)}. ` : ''}${st.theirs < st.n ? `${pn}: ${st.theirs} з ${st.n}. Результат оновиться сам.` : ''}</p>`}
+      </section>`;
+    if (st.mine < st.n) html += `<button class="btn sun" data-act="play" data-r="${esc(R.id)}">Відповідати далі</button>`;
+    if (R.mode === 'know' && st.both) {
+      html += `<div class="card"><h2>Хто кого краще знає</h2>
+        <p class="mute">Скільки разів кожен правильно вгадує відповідь іншого</p>
+        <div class="row"><span class="who">${mn}</span><div class="bar"><i style="width:${st.iPct}%"></i></div><span class="num">${st.iOk}/${st.iG}</span></div>
+        <div class="row"><span class="who">${pn}</span><div class="bar sun"><i style="width:${st.tPct}%"></i></div><span class="num">${st.tOk}/${st.tG}</span></div>
+        <p>Однакових відповідей: <b>${st.pct}%</b> (${st.same} з ${st.both})</p></div>`;
+    } else if (st.both) {
+      html += `<div class="card"><div class="row"><span class="who">Збіги</span><div class="bar sun"><i style="width:${st.pct}%"></i></div><span class="num">${st.same}/${st.both}</span></div></div>`;
+    }
+    const items = R.qs.map((q, i) => {
+      const a = A[i], b = B[i];
+      if (!a) return '';
+      const hit = b && isMatch(q, a, b);
+      let g = '';
+      if (R.mode === 'know' && !q.w && b) {
+        g = `<span>${mn} вгадує: <b>${esc(label(q, a.g, me.id))}</b>${a.g === b.a ? ' ✓' : ''}</span><span>${pn} вгадує: <b>${esc(label(q, b.g, S.partner))}</b>${b.g === a.a ? ' ✓' : ''}</span>`;
+      }
+      return `<li class="${hit ? 'hit' : ''}"><p class="q">${esc(q.q)}</p><div class="a">
+        <span>${mn}: <b>${esc(label(q, a.a, me.id))}</b></span>
+        <span>${pn}: <b>${b ? esc(label(q, b.a, S.partner)) : 'ще думає…'}</b></span>${g}</div></li>`;
+    }).join('');
+    html += `<div class="card"><h2>Усі відповіді</h2>${items ? `<ul class="list">${items}</ul>` : '<p class="empty">Тут з\'являться відповіді, щойно ти почнеш грати.</p>'}</div>`;
+    html += `<button class="btn sun" data-act="setup">Новий раунд</button>`;
+    if (st.both) html += `<button class="btn ghost" data-act="shareResult" data-r="${esc(R.id)}">Поділитися результатом</button>`;
+    return html;
+  },
+
+  custom() {
+    const list = custom();
+    return `<button class="back" data-act="${room ? 'home' : 'toStart'}">← Назад</button>
+      <h1>Свої питання</h1>
+      <form class="card" id="cqForm" novalidate>
+        <label for="cq">Питання</label>
+        <textarea id="cq" maxlength="200" placeholder="Напр. Яке наше найкраще спільне свято?"></textarea>
+        <label class="check"><input type="checkbox" id="cw"> Це питання «Хто з нас…?» (варіанти: я / партнер / обоє)</label>
+        <div id="cos">${[0, 1, 2, 3].map(k => `<input id="co${k}" maxlength="120" placeholder="Варіант ${k + 1}${k > 1 ? ' (не обов\'язково)' : ''}">`).join('')}</div>
+        <button class="btn" type="submit">Додати питання</button>
+        <p class="err" id="er" role="alert"></p>
+      </form>
+      <div class="card"><h2>Ваші питання (${list.length})</h2>
+        ${list.length ? `<ul class="list">${list.map(x => `<li><button class="del" data-act="delq" data-v="${esc(x.id)}" aria-label="Видалити питання">Видалити</button><p class="q">${esc(x.q)}</p><div class="a">${x.w ? '<span>Хто з нас…?</span>' : x.o.map(o => `<span>${esc(o)}</span>`).join('')}</div></li>`).join('')}</ul>` : '<p class="empty">Поки порожньо. Додані питання з\'являться окремою темою, коли створюватимеш раунд.</p>'}
+      </div>`;
+  },
+};
+
+function reveal(R, i, st) {
+  const q = R.qs[i];
+  const A = (R.ans[me.id] || {})[i], B = S.partner ? (R.ans[S.partner] || {})[i] : null;
+  const last = myNext(R) < 0;
+  const mn = esc(me.name || 'Ти'), pn = esc(pName());
+  let res = '';
+  if (A && B) {
+    res = isMatch(q, A, B) ? '<span class="badge yes">Збіг!</span>' : '<span class="badge no">Різні відповіді</span>';
+    if (R.mode === 'know' && !q.w) {
+      res += `<p class="guess">Влучні здогадки: ${mn} — <b>${A.g === B.a ? 'так' : 'ні'}</b>, ${pn} — <b>${B.g === A.a ? 'так' : 'ні'}</b></p>`;
+    }
+  } else {
+    res = `<p class="mute">${pn} ще не відповідає на це питання. Як тільки відповідь прийде — вона з'явиться тут і в результатах.</p>`;
+  }
+  return `<div class="playtop"><button class="back" data-act="home">← До пари</button><span>${i + 1} з ${st.n}</span></div>
+    <div class="bar top-bar"><i style="width:${pctW(i + 1, st.n)}"></i></div>
+    <div class="card">
+      <p class="cat">${esc(catName(q.c))}</p>
+      <h2 class="qt">${esc(q.q)}</h2>
+      <div class="duo">
+        <div><span>${mn}</span><b>${A ? esc(label(q, A.a, me.id)) : '—'}</b></div>
+        <div class="${B ? '' : 'wait'}"><span>${pn}</span><b>${B ? esc(label(q, B.a, S.partner)) : 'ще думає…'}</b></div>
+      </div>
+      ${res}
+      <button class="btn" data-act="next">${last ? 'До результатів' : 'Далі'}</button>
+    </div>`;
+}
+
+const after = {
+  start() {
+    const f = document.getElementById('startForm');
+    f.addEventListener('submit', ev => { ev.preventDefault(); actions.join(); });
+    document.getElementById('nm').addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); document.getElementById('cd').focus(); } });
+  },
+  results() {
+    const R = roundById(ui.rid);
+    if (ui.animate && R) { ui.animate = false; settleScene(Math.round((100 - stats(R).score) * 0.62)); }
+  },
+  custom() {
+    const cw = document.getElementById('cw'), cos = document.getElementById('cos');
+    cw.addEventListener('change', () => { cos.hidden = cw.checked; });
+    document.getElementById('cqForm').addEventListener('submit', ev => {
+      ev.preventDefault();
+      const q = document.getElementById('cq').value.trim();
+      const o = [0, 1, 2, 3].map(k => document.getElementById('co' + k).value.trim()).filter(Boolean);
+      const er = document.getElementById('er');
+      if (!q) { er.textContent = 'Напиши питання.'; return; }
+      if (!cw.checked && o.length < 2) { er.textContent = 'Потрібно хоча б два варіанти відповіді.'; return; }
+      const list = custom();
+      list.push(cw.checked ? { id: rnd(8), q, w: 1 } : { id: rnd(8), q, o });
+      store.set('md:custom', list);
+      if (!ui.setup.cats.includes('mine')) { ui.setup.cats.push('mine'); store.set('md:setup', ui.setup); }
+      render();
+    });
+  },
+};
+
+function flash(btn, text) {
+  if (!btn) return;
+  const old = btn.textContent;
+  btn.textContent = text;
+  setTimeout(() => { btn.textContent = old; }, 1800);
+}
+async function shareText(text, url, btn) {
+  try { if (navigator.share) { await navigator.share({ title: 'Ми двоє', text, url }); return; } }
+  catch (e) { if (e && e.name === 'AbortError') return; }
+  try { await navigator.clipboard.writeText(text + '\n' + url); flash(btn, 'Скопійовано — встав у чат'); }
+  catch { flash(btn, 'Код: ' + (room ? room.code : '')); }
+}
+
+function readName() {
+  const v = document.getElementById('nm').value.trim().slice(0, 30);
+  if (!v) { document.getElementById('er').textContent = 'Напиши своє ім\'я — його побачить партнер.'; document.getElementById('nm').focus(); return null; }
+  me.name = v; store.set('md:me', me);
+  return v;
+}
+
+const actions = {
+  async create() {
+    if (!readName()) return;
+    await openRoom(rnd(6, ABC));
+    send({ t: 'hi' });
+    go('room');
+  },
+  async join() {
+    if (!readName()) return;
+    const raw = document.getElementById('cd').value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!CODE_RE.test(raw)) { document.getElementById('er').textContent = 'Код — це 6 символів, як-от K7M2QX (без літер O та I, без 0 та 1).'; document.getElementById('cd').focus(); return; }
+    await openRoom(raw);
+    send({ t: 'hi' });
+    try { history.replaceState(null, '', location.pathname); } catch {}
+    go('room');
+  },
+  invite(b) {
+    shareText(`Давай пограємо в «Ми двоє» — тест для пари! Відкрий посилання і введи код ${room.code}`, appUrl() + '?c=' + room.code, b);
+  },
+  shareResult(b) {
+    const R = roundById(b.dataset.r); if (!R) return;
+    const st = stats(R);
+    shareText(`${me.name} + ${pName()}: ${st.score}% — ${verdict(R, st.score)} (гра «Ми двоє», ${modeName(R.mode).toLowerCase()})`, appUrl(), b);
+  },
+  home() { go('room', { reveal: null, leaving: false }); },
+  toStart() { go('start'); },
+  setup() { go('setup', { leaving: false }); },
+  custom() { go('custom', { leaving: false }); },
+  mode(b) { ui.setup.mode = b.dataset.v; store.set('md:setup', ui.setup); render(); },
+  cat(b) {
+    const v = b.dataset.v, c = ui.setup.cats;
+    ui.setup.cats = c.includes(v) ? c.filter(x => x !== v) : [...c, v];
+    store.set('md:setup', ui.setup); render();
+  },
+  count(b) { ui.setup.n = +b.dataset.v; store.set('md:setup', ui.setup); render(); },
+  start() {
+    const qs = pick(ui.setup.cats, ui.setup.n);
+    if (!qs.length) return;
+    const r = rnd(8);
+    send({ t: 'round', r, m: ui.setup.mode, qs });
+    go('play', { rid: r, reveal: null, sel: { a: null, g: null } });
+  },
+  play(b) { go('play', { rid: b.dataset.r, reveal: null, sel: { a: null, g: null } }); },
+  results(b) { go('results', { rid: b.dataset.r, animate: true }); },
+  pick(b) { ui.sel[b.dataset.k] = +b.dataset.v; render(); },
+  answer(b) {
+    const R = roundById(ui.rid); if (!R) return;
+    const i = +b.dataset.i;
+    if (ui.sel.a == null || (R.ans[me.id] || {})[i]) return;
+    send({ t: 'ans', r: R.id, i, a: ui.sel.a, g: ui.sel.g });
+    ui.sel = { a: null, g: null };
+    ui.reveal = i;
+    render(); scrollTo(0, 0);
+  },
+  next() {
+    const R = roundById(ui.rid);
+    ui.reveal = null;
+    if (R && myNext(R) < 0) go('results', { animate: true }, false);
+    else { render(); scrollTo(0, 0); }
+  },
+  leave() {
+    if (!ui.leaving) { ui.leaving = true; render(); return; }
+    ui.leaving = false; leaveRoom(); go('start');
+  },
+  delq(b) { store.set('md:custom', custom().filter(x => x.id !== b.dataset.v)); render(); },
+};
+app.addEventListener('click', ev => {
+  const b = ev.target.closest('[data-act]');
+  if (!b || b.disabled || !app.contains(b)) return;
+  const f = actions[b.dataset.act];
+  if (f) { ev.preventDefault(); f(b); }
+});
+
+// ---------- старт ----------
+async function boot() {
+  if (!window.crypto || !crypto.subtle) {
+    app.innerHTML = '<div class="card"><h2>Потрібне захищене з\'єднання</h2><p>Відкрийте гру за адресою, що починається з https://</p></div>';
+    return;
+  }
+  const code = store.get('md:cur', null);
+  if (typeof code === 'string' && CODE_RE.test(code)) { await openRoom(code); ui.screen = 'room'; }
+  try { history.replaceState({ s: ui.screen }, ''); } catch {}
+  render();
+}
+boot();
+
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
+}
