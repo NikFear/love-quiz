@@ -23,13 +23,13 @@
   --card:#fff;--ink:#2b0a16;--mute:#7b4757;--line:#f2d0da;
   --rose:#d81f4a;--pink:#ffe0e8;--sun:#ffcf3f;--sunink:#2b0a16;
   --shadow:0 12px 30px rgba(70,0,25,.22);
-  --head:'Unbounded',system-ui,sans-serif;
+  --head:'Unbounded',system-ui,sans-serif;--body:'Nunito',system-ui,sans-serif;--sea:#1a6fa8;
 }
 @media (prefers-color-scheme:dark){:root{
   color-scheme:dark;
   --field:#2a0814;--field2:#3a0c1d;
   --card:#45132a;--ink:#ffe9ef;--mute:#e0a9ba;--line:#6a2445;
-  --rose:#ff4f7b;--pink:#6a1e3f;--shadow:0 12px 30px rgba(0,0,0,.4);
+  --rose:#ff4f7b;--pink:#6a1e3f;--sea:#15507c;--shadow:0 12px 30px rgba(0,0,0,.4);
 }}
 *{box-sizing:border-box;min-width:0}
 html{-webkit-text-size-adjust:100%}
@@ -124,6 +124,42 @@ main>.btn.ghost{color:#fff;border-color:rgba(255,255,255,.45)}
 .check input{width:24px;height:24px;margin:0;accent-color:var(--rose)}
 .del{float:inline-end;background:none;border:0;color:var(--rose);font-weight:800;min-height:44px;padding:0 4px}
 .empty{color:var(--mute);margin:0}
+.seacard{padding:16px 12px}
+.seacard h2,.seacard>p{margin-inline:6px}
+.sea{--c:rgba(255,255,255,.24);display:grid;grid-template-columns:1.15em repeat(10,minmax(0,1fr));isolation:isolate;border-radius:16px;overflow:hidden;background:var(--sea);color:#fff;padding:4px 6px 6px 2px;user-select:none;-webkit-user-select:none}
+.sea i{font-style:normal}
+.sea .ax{font-size:13px;font-weight:800;line-height:1;display:grid;place-items:center;opacity:.85;min-height:20px}
+.sea .c{position:relative;aspect-ratio:1;border:0 solid var(--c);border-width:1px 0 0 1px;padding:0;margin:0;background:none;border-radius:0;display:block;width:100%}
+.sea button.c{cursor:crosshair}
+.sea button.c:hover{background:rgba(255,255,255,.22)}
+.sea button.c:active{background:var(--sun)}
+.sea button.c:focus-visible{outline-offset:-3px;z-index:3}
+.sea .c::after{position:absolute;inset:0;z-index:2;display:grid;place-items:center;font:800 clamp(15px,5vw,24px)/1 var(--body)}
+.sea .miss{background:rgba(255,255,255,.13)}
+.sea .miss::after{content:"•"}
+.sea .near{background:rgba(255,255,255,.07)}
+.sea .near::after{content:"·";opacity:.75}
+.sea .hit{background:var(--sun)}
+.sea .hit::after{content:"✕";color:#2b0a16}
+.sea .sunk::after{content:"✕";color:#fff}
+.sea .last{box-shadow:inset 0 0 0 3px #fff}
+.sea .ship{position:relative;z-index:1;pointer-events:none;margin:2px;border-radius:99px;background:#ff8fb1;border:2.5px solid #2b0a16}
+.sea .ship.down{background:#a30f36}
+.sea .hit.own{background:none}
+.sea .hit.own::after{color:#2b0a16;background:radial-gradient(circle,var(--sun) 56%,transparent 58%)}
+.sea.place{touch-action:pan-y}
+.sea.place .own{touch-action:none;cursor:grab}
+.sea .ship.held{z-index:4;background:var(--sun);transform:scale(1.04)}
+.sea .ship.bad{background:#8a7078;opacity:.85}
+.sea.wait{opacity:.72}
+.sea.small{max-width:330px;margin-inline:auto}
+.fleet{display:flex;flex-wrap:wrap;gap:8px 12px;margin:12px 6px 0}
+.fleet span{display:flex;gap:2px}
+.fleet i{width:12px;height:12px;border-radius:4px;background:var(--rose)}
+.fleet .gone{opacity:.28}
+.turn{border-radius:20px;padding:12px 18px;margin:0 0 4px;background:rgba(255,255,255,.14)}
+.turn b{display:block;font:800 20px/1.25 var(--head)}
+.turn.my{background:var(--sun);color:var(--sunink)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 @media (min-width:600px){h1{font-size:40px}.qt{font-size:26px}}
 </style>
@@ -131,7 +167,8 @@ main>.btn.ghost{color:#fff;border-color:rgba(255,255,255,.45)}
 <body>
 <header class="top"><span class="logo">Ми двоє</span><span id="net" class="net" aria-live="polite"></span></header>
 <main id="app"><p class="lead" style="text-align:center;margin-top:30vh">Завантаження…</p></main>
-<script src="questions.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script src="questions.js?v=5"></script>
+<script src="sea.js?v=5"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

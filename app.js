@@ -74,8 +74,9 @@ async function openRoom(code) {
   const saved = store.get('md:r:' + code, {});
   const r = {
     code, base: await topicFor(code), key: await keyFor(code),
-    env: Array.isArray(saved.env) ? saved.env.filter(okEnv) : [], pending: true, links: [],
+    env: Array.isArray(saved.env) ? saved.env.filter(okEnv) : [], pending: true, links: [], got: new Set(),
   };
+  keepRoom(r.base);
   r.seen = new Set(r.env.map(e => e.u));
   room = r;
   store.set('md:cur', code);
@@ -88,11 +89,30 @@ function closeRoom() { if (room) { room.links.forEach(L => L.close()); room.link
 function leaveRoom() {
   if (!room) return;
   // прибираємо свій збережений стан з брокера (порожнє retained-повідомлення)
-  const topics = [me.id, ...aliases().yes].map(id => room.base + '/' + id);
-  room.links.forEach(L => L.wipe(topics)); // саме закриє з'єднання, коли зітре
+  const topics = [me.id, ...aliases().yes].map(id => room.base + '/' + id), ts = Date.now();
+  store.set('md:wipe', [...wipes(), ...BROKERS.map(url => ({ url, topics, ts }))]);
+  room.links.forEach((L, i) => wipeWith(L, BROKERS[i], topics)); // саме закриє з'єднання, коли зітре
   store.del('md:r:' + room.code); store.del(aliasKey(room.code)); store.del('md:cur');
   room = null; S = null;
   updateNet();
+}
+// Якщо вийти без зв'язку й одразу закрити гру, стирання доробимо при наступному запуску.
+const wipes = () => { const w = store.get('md:wipe', []); return Array.isArray(w) ? w.filter(x => x && typeof x.url === 'string' && Array.isArray(x.topics) && x.topics.length) : []; };
+let wiping = [];
+function wipeWith(L, url, topics) {
+  wiping.push({ L, topics });
+  L.wipe(topics, () => store.set('md:wipe', wipes().filter(w => !(w.url === url && w.topics[0] === topics[0]))));
+}
+function resumeWipes() {
+  const w = wipes().filter(x => BROKERS.includes(x.url) && Date.now() - x.ts < 30 * 864e5);
+  store.set('md:wipe', w);
+  w.forEach(x => wipeWith(mqttLink(x.url, '', () => {}, () => {}), x.url, x.topics));
+}
+function keepRoom(base) { // повернулись у цю ж пару — стирати вже не треба
+  const mine = x => x.topics[0].startsWith(base + '/');
+  wiping.filter(mine).forEach(x => x.L.close());
+  wiping = wiping.filter(x => !mine(x));
+  if (wipes().some(mine)) store.set('md:wipe', wipes().filter(x => !mine(x)));
 }
 const isOnline = () => !!room && room.links.some(L => L.up);
 function updateNet() {
@@ -115,6 +135,8 @@ async function receive(r, topic, bytes) {
   let data;
   try { data = await unseal(r.key, bytes); } catch { return; } // чуже або пошкоджене
   if (!data || !Array.isArray(data.env)) return;
+  const live = r.got.has(who); // не перше (збережене) повідомлення, а новина наживо
+  r.got.add(who);
   let changed = false;
   for (const e of data.env) {
     if (!okEnv(e) || e.p !== who || r.seen.has(e.u)) continue;
@@ -122,8 +144,9 @@ async function receive(r, topic, bytes) {
     if (e.t === 'round' && Array.isArray(e.qs)) markUsed(e.qs.map(q => q && q.id).filter(x => typeof x === 'string'));
   }
   if (changed && room === r) {
-    const waited = ui.screen === 'room' && partnerPicks(), was = current();
+    const waited = ui.screen === 'room' && !S.maybeMe.length && (live || partnerPicks()), was = current();
     r.env.sort((a, b) => a.ts - b.ts);
+    prune(r);
     saveRoom(); build();
     const T = current();
     if (waited && T && T !== was && T.id !== was?.id && T.by === S.partner) go('play', { rid: T.id, reveal: null, sel: { a: null, g: null } });
@@ -131,10 +154,19 @@ async function receive(r, topic, bytes) {
   }
 }
 
+// Нова заявка чи довший список пострілів повністю замінюють попередні.
+function prune(r) {
+  const best = {}, key = e => (e.t === 'pick' ? 'pick|' + e.p : e.t === 'shots' ? 'shots|' + e.p + '|' + e.g : '');
+  const rank = e => (e.t === 'pick' ? e.ts : Array.isArray(e.s) ? e.s.length : -1);
+  for (const e of r.env) { const k = key(e); if (k && (!best[k] || rank(e) >= rank(best[k]))) best[k] = e; }
+  r.env = r.env.filter(e => { const k = key(e); return !k || best[k] === e; });
+}
+
 function send(e) {
   if (!room) return;
   Object.assign(e, { u: rnd(14), p: me.id, n: me.name, ts: Date.now() });
   room.seen.add(e.u); room.env.push(e); room.pending = true;
+  prune(room);
   if (e.t === 'round') markUsed(e.qs.map(q => q.id).filter(Boolean));
   saveRoom(); build(); updateNet();
   publishMine();
@@ -150,11 +182,13 @@ async function doPublish() {
   try {
     const keep = new Set(S.list.slice(-15).map(R => R.id)); // останні 15 раундів
     let hi = null, claim = null;
+    const seaFrom = Math.max(0, ...Object.keys(S.sea).map(Number)) - 10; // останні 10 боїв
     const mine = [];
     for (const e of r.env) {
       if (e.p !== me.id) continue;
       if (e.t === 'hi') hi = e;
       else if (e.t === 'pick') claim = e;
+      else if (['sea', 'fleet', 'shots', 'quit'].includes(e.t)) { if (e.g > seaFrom) mine.push(e); }
       else if ((e.t === 'round' || e.t === 'ans') && keep.has(e.r)) mine.push(e);
     }
     if (claim) mine.push(claim);
@@ -178,7 +212,7 @@ function pkt(head, body) {
   return cat([head], v, body);
 }
 function mqttLink(url, filter, onMsg, onState) {
-  let ws = null, ping = 0, timer = 0, tries = 0, up = false, closed = false, heard = true, onUp = null, buf = new Uint8Array(0);
+  let ws = null, ping = 0, timer = 0, tries = 0, up = false, closed = false, heard = true, onUp = null, onPong = null, buf = new Uint8Array(0);
   function drop() {
     clearInterval(ping);
     if (ws) { ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null; try { ws.close(); } catch {} ws = null; }
@@ -222,7 +256,7 @@ function mqttLink(url, filter, onMsg, onState) {
         let p = 2 + tl;
         if ((head >> 1) & 3) p += 2;
         onMsg(td.decode(body.subarray(2, 2 + tl)), body.slice(p));
-      }
+      } else if (type === 13 && onPong) onPong();
     }
   }
   open();
@@ -232,9 +266,16 @@ function mqttLink(url, filter, onMsg, onState) {
     get up() { return up; },
     publish, close,
     // стерти збережене з брокера й закритись; якщо зв'язку ще нема — дочекатись його
-    wipe(topics) {
-      onUp = () => { topics.forEach(t => publish(t, new Uint8Array(0))); close(); };
-      if (up) onUp(); else setTimeout(close, 60000);
+    // (брокер обробляє все по черзі, тож відповідь на ping означає, що стерто)
+    wipe(topics, done) {
+      onUp = () => {
+        topics.forEach(t => publish(t, new Uint8Array(0)));
+        onPong = () => { onPong = null; close(); done?.(); };
+        clearTimeout(timer); timer = setTimeout(() => { drop(); retry(); }, 5000);
+        try { ws.send(new Uint8Array([0xc0, 0])); } catch {}
+      };
+      setTimeout(close, 60000);
+      if (up) onUp();
     },
     restart() { if (closed) return; tries = 0; clearTimeout(timer); open(); },
   };
@@ -250,7 +291,7 @@ function cleanQ(x) {
   return o.length >= 2 ? { ...q, o } : null;
 }
 function build() {
-  S = { players: {}, rounds: {}, list: [], partner: null, maybeMe: [], picks: {} };
+  S = { players: {}, rounds: {}, list: [], partner: null, maybeMe: [], picks: {}, sea: {} };
   if (!room) return;
   // У парі рівно двоє: мої id (з усіх моїх пристроїв) — це я, решта — партнер.
   const al = aliases(), mine = new Set([me.id, ...al.yes]);
@@ -264,6 +305,13 @@ function build() {
     if (name) P.name = name;
     if (e.t === 'pick') S.picks[who] = { on: !!e.on, s: Number.isFinite(e.s) ? e.s : e.ts, ts: e.ts };
     if (e.t === 'round') S.picks[who] = null; // вибір зроблено
+    if (['sea', 'fleet', 'shots', 'quit'].includes(e.t) && Number.isInteger(e.g) && e.g > 0 && e.g < 100000) {
+      const G = S.sea[e.g] ||= { by: null, fleet: {}, shots: {}, quit: {} };
+      if (e.t === 'sea') G.by ||= who;
+      else if (e.t === 'fleet') { if (!G.fleet[who] && SEA.valid(e.f)) G.fleet[who] = { f: e.f, ts: e.ts }; }
+      else if (e.t === 'quit') G.quit[who] = true;
+      else if (Array.isArray(e.s) && e.s.length > (G.shots[who]?.length || 0)) G.shots[who] = e.s.slice(0, 200);
+    }
     if (e.p === me.id) myTs = Math.min(myTs, e.ts);
     else if (!mine.has(e.p) && !al.no.includes(e.p)) { const o = others[e.p] ||= { id: e.p, name: '', ts: e.ts }; if (name) o.name = name; }
     if (e.t === 'round' && typeof e.r === 'string' && !S.rounds[e.r] && Array.isArray(e.qs)) {
@@ -350,6 +398,12 @@ setInterval(() => {
   const now = partnerPicks();
   if (now !== wasPicking) { wasPicking = now; refresh(); } // заявка партнера застаріла
 }, 5000);
+// Розділ 18+ вимкнено, доки на цьому телефоні не підтвердять вік. Другий потрапляє
+// в раунд автоматично, тож його телефон теж спершу питає.
+const isAdult = () => store.get('md:adult', false) === true;
+const adultCard = (title, no) => `<div class="card" role="group" aria-label="Розділ 18+"><h2>${title}</h2>
+  <p>Тут відверті питання про секс. Вам обом уже є 18, і поруч немає зайвих очей?</p>
+  <button class="btn sun" data-act="adultYes">Так, нам є 18</button>${no}</div>`;
 function newRound(cls, text) {
   return partnerPicks()
     ? `<div class="card" role="status"><h2>${esc(pName())} вибирає питання…</h2><p>Нічого натискати не треба: щойно вибір буде готовий, відкриється спільний раунд.</p></div>`
@@ -383,9 +437,106 @@ function verdict(R, p) {
   return p >= 90 ? 'Одна душа на двох' : p >= 75 ? 'Дуже схожі — аж підозріло' : p >= 55 ? 'Спільного багато, а сюрпризи теж є' : p >= 35 ? 'Протилежності притягуються' : 'Вам точно не нудно разом';
 }
 
+// ---------- морський бій ----------
+// Бої нумеруються: якщо обоє натиснуть «Почати бій» разом, це той самий бій.
+function seaGame(g) {
+  const G = S.sea[g] || { fleet: {}, shots: {}, quit: {}, by: null }, P = S.partner;
+  const a = G.fleet[me.id], b = P && G.fleet[P];
+  const first = a && b ? (a.ts < b.ts || (a.ts === b.ts && me.id < P) ? 0 : 1) : 0; // хто перший розставив
+  const r = SEA.replay({
+    fleets: [a?.f, b?.f], first,
+    shots: [G.shots[me.id] || [], (P && G.shots[P]) || []],
+    quit: [!!G.quit[me.id], !!(P && G.quit[P])],
+  });
+  return { ...r, g, G, mine: a?.f || null, theirs: b?.f || null };
+}
+function seaCur() {
+  const m = Math.max(0, ...Object.keys(S.sea).map(Number));
+  return m && seaGame(m).winner == null ? m : m + 1;
+}
+function seaScore() {
+  const w = [0, 0];
+  for (const g of Object.keys(S.sea)) { const x = seaGame(+g).winner; if (x != null) w[x]++; }
+  return w;
+}
+const seaScoreText = () => { const [a, b] = seaScore(); return a + b ? `Рахунок: ${esc(me.name || 'Ти')} ${a} : ${b} ${esc(pName())}` : ''; };
+const SEA_RES = { miss: 'повз', hit: 'влучно!', sunk: 'корабель потоплено!' };
+function seaStatus() { // що зараз із боєм і чи треба щось робити мені
+  const g = seaCur(), x = seaGame(g), started = !!S.sea[g], pn = esc(pName());
+  if (!started) return { urgent: false, text: 'Класичні правила: поле 10×10, влучання дає ще один хід.', btn: seaScoreText() ? 'Ще бій' : 'Почати бій' };
+  if (!x.mine) return x.theirs || x.G.by === S.partner
+    ? { urgent: true, title: `${pn} кличе в морський бій`, text: x.theirs ? 'Кораблі партнера вже на місцях.' : 'Розстав свої кораблі — і починаємо.', btn: 'До бою' }
+    : { urgent: false, text: 'Твої кораблі ще не розставлені.', btn: 'Розставити кораблі' };
+  if (!x.theirs) return { urgent: false, text: `Твої кораблі на місцях. ${pn} ще розставляє свої.`, btn: 'Відкрити бій' };
+  return x.turn === 0 ? { urgent: true, title: 'Морський бій: твій хід', text: `Ворожих кораблів лишилось: ${x.left[1]}.`, btn: 'Стріляти' }
+    : { urgent: false, text: `Зараз ходить ${pn}.`, btn: 'Відкрити бій' };
+}
+function seaCard(st) {
+  const sc = seaScoreText();
+  return `<div class="card"><h2>${st.title || 'Морський бій'}</h2><p>${st.text}</p>${sc ? `<p class="mute">${sc}</p>` : ''}
+    <button class="btn ${st.urgent ? 'sun' : 'ghost'}" data-act="sea">${st.btn}</button></div>`;
+}
+function seaBoard({ cls = '', ships = [], marks = new Map(), last = null, live = false, title }) {
+  const own = new Set(ships.flatMap(SEA.cells));
+  let h = '';
+  for (let i = 0; i < 10; i++) h += `<i class="ax" style="grid-area:1/${i + 2}">${SEA.LETTERS[i]}</i><i class="ax" style="grid-area:${i + 2}/1">${i + 1}</i>`;
+  for (let c = 0; c < 100; c++) {
+    const m = marks.get(c) || '', at = `style="grid-area:${Math.floor(c / 10) + 2}/${c % 10 + 2}" data-c="${c}"`;
+    const k = `c ${m} ${c === last ? 'last' : ''} ${own.has(c) ? 'own' : ''}`;
+    h += live && !m ? `<button class="${k}" ${at} data-act="fire" aria-label="${SEA.name(c)}"></button>` : `<i class="${k}" ${at}></i>`;
+  }
+  h += ships.map((s, i) => `<i class="ship ${SEA.cells(s).every(c => marks.get(c) === 'sunk') ? 'down' : ''}" data-i="${i}" style="${shipArea(s)}"></i>`).join('');
+  return `<div class="sea ${cls}" role="group" aria-label="${title}">${h}</div>`;
+}
+const shipArea = ([x, y, l, v]) => `grid-area:${y + 2}/${x + 2}/span ${v ? l : 1}/span ${v ? 1 : l}`;
+function seaLeft(fleet, marks) { // які кораблі ще на плаву
+  const alive = fleet.filter(s => !SEA.cells(s).every(c => marks.get(c) === 'sunk')).map(s => s[2]);
+  return `<div class="fleet">${SEA.LENS.map(l => { const k = alive.indexOf(l); if (k >= 0) alive.splice(k, 1); return `<span class="${k >= 0 ? '' : 'gone'}">${'<i></i>'.repeat(l)}</span>`; }).join('')}</div>`;
+}
+let drag = null;
+function seaPlacing() { // тягнути — пересунути, торкнутись — розвернути
+  const bd = app.querySelector('.sea.place');
+  if (!bd) return;
+  const at = ev => { const r = bd.querySelector('[data-c="0"]').getBoundingClientRect(); return [Math.floor((ev.clientX - r.left) / r.width), Math.floor((ev.clientY - r.top) / r.height)]; };
+  const rest = i => ui.fleet.filter((_, j) => j !== i);
+  bd.addEventListener('pointerdown', ev => {
+    const [x, y] = at(ev);
+    if (x < 0 || y < 0 || x > 9 || y > 9) return;
+    const i = ui.fleet.findIndex(s => SEA.cells(s).includes(y * 10 + x));
+    if (i < 0) return;
+    ev.preventDefault();
+    try { bd.setPointerCapture(ev.pointerId); } catch {}
+    const s = ui.fleet[i];
+    drag = { i, dx: x - s[0], dy: y - s[1], to: s, moved: false, el: bd.querySelector(`.ship[data-i="${i}"]`) };
+    drag.el.classList.add('held');
+  });
+  bd.addEventListener('pointermove', ev => {
+    if (!drag) return;
+    const [x, y] = at(ev), [, , l, v] = ui.fleet[drag.i], cl = (n, m) => Math.max(0, Math.min(m, n));
+    const s = [cl(x - drag.dx, v ? 9 : 10 - l), cl(y - drag.dy, v ? 10 - l : 9), l, v];
+    if (s.join() === drag.to.join()) return;
+    drag.to = s; drag.moved = true;
+    drag.el.style.cssText = shipArea(s);
+    drag.el.classList.toggle('bad', !SEA.fits(s, rest(drag.i)));
+  });
+  const end = ev => {
+    if (!drag) return;
+    const { i, to, moved } = drag;
+    drag = null; ui.seaHint = '';
+    if (ev.type === 'pointerup') {
+      const s = moved ? (SEA.fits(to, rest(i)) ? to : null) : SEA.rotate(ui.fleet, i);
+      if (s) ui.fleet = ui.fleet.map((o, j) => (j === i ? s : o));
+      else if (moved || ui.fleet[i][2] > 1) ui.seaHint = moved ? 'Сюди не можна: кораблі не мають торкатися.' : 'Тут тісно для розвороту — спершу пересунь корабель.';
+    }
+    render();
+  };
+  bd.addEventListener('pointerup', end);
+  bd.addEventListener('pointercancel', end);
+}
+
 // ---------- банк і свої питання ----------
 const custom = () => { const c = store.get('md:custom', []); return Array.isArray(c) ? c : []; };
-function markUsed(ids) { if (!ids.length) return; const used = store.get('md:used', []); store.set('md:used', [...(Array.isArray(used) ? used : []), ...ids].slice(-400)); }
+function markUsed(ids) { if (!ids.length) return; const used = store.get('md:used', []); store.set('md:used', [...(Array.isArray(used) ? used : []), ...ids].slice(-1500)); }
 function pick(cats, n) {
   const used = new Set(store.get('md:used', []));
   const pool = [];
@@ -431,7 +582,7 @@ function settleScene(d) {
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isInstalled = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 const ui = {
-  screen: 'start', rid: null, sel: { a: null, g: null }, reveal: null, leaving: false, animate: false,
+  screen: 'start', rid: null, sel: { a: null, g: null }, reveal: null, leaving: false, animate: false, seaG: 0, fleet: null, seaHint: '', quitting: false, askAdult: false,
   setup: (() => { const s = store.get('md:setup', null); return s && Array.isArray(s.cats) ? s : { mode: 'same', cats: ['quick', 'taste', 'us', 'who'], n: 15 }; })(),
 };
 
@@ -458,12 +609,15 @@ function render() {
   syncPick();
   updateNet();
   const v = views[ui.screen] || views.start;
+  const foc = document.activeElement?.closest?.('.sea') ? document.activeElement.dataset.c : null;
   app.innerHTML = v();
+  if (foc) (app.querySelector(`button[data-c="${foc}"]`) || app.querySelector('.sea button'))?.focus({ preventScroll: true });
   after[ui.screen]?.();
 }
 function refresh() {
+  if (drag) return; // саме тягнуть корабель — намалюємо, коли відпустять
   // нові дані від партнера: перемальовуємо лише екрани без полів вводу
-  if (['room', 'setup', 'play', 'results'].includes(ui.screen)) render(); else updateNet();
+  if (['room', 'setup', 'play', 'results', 'sea'].includes(ui.screen)) render(); else updateNet();
 }
 
 const views = {
@@ -510,6 +664,8 @@ const views = {
         <button class="btn sun" data-act="invite">Поділитися запрошенням</button>
         <p class="mute">Партнер відкриває «Ми двоє», пише своє ім'я і цей код. Починати можна вже зараз — твої відповіді дочекаються.</p></div>`;
     }
+    const sea = S.partner ? seaStatus() : null;
+    if (sea && sea.urgent) html += seaCard(sea);
     if (R) {
       const st = stats(R);
       const myLeft = st.mine < st.n;
@@ -523,6 +679,7 @@ const views = {
     }
     html += newRound(R && !stats(R).done ? 'ghost' : 'sun', R ? 'Новий раунд' : 'Обрати питання і почати');
     if (!R && !partnerPicks()) html += '<p class="note">Питання вибирає хтось один — другий одразу потрапить у той самий раунд.</p>';
+    if (sea && !sea.urgent) html += seaCard(sea);
     const past = S.list.slice(0, -1).filter(x => { const st = stats(x); return st.mine || st.theirs; }).reverse();
     if (past.length) {
       html += `<div class="card"><h2>Ваші раунди</h2>${past.map(x => {
@@ -550,6 +707,7 @@ const views = {
         </div>
         <h2>Теми</h2>
         <div class="chips">${cats.map(([k, n, c]) => `<button class="chip ${s.cats.includes(k) ? 'on' : ''}" data-act="cat" data-v="${k}" aria-pressed="${s.cats.includes(k)}">${esc(n)} <small>${c}</small></button>`).join('')}</div>
+        ${ui.askAdult ? adultCard('Гаряче 18+', '<button class="btn ghost" data-act="adultNo">Ні, не треба</button>') : ''}
         <h2>Скільки питань</h2>
         <div class="chips">${[10, 15, 20, 30].map(n => `<button class="chip ${s.n === n ? 'on' : ''}" data-act="count" data-v="${n}" aria-pressed="${s.n === n}">${n}</button>`).join('')}</div>
         <button class="btn" data-act="start" ${total ? '' : 'disabled'}>Почати раунд</button>
@@ -566,6 +724,9 @@ const views = {
     const i = myNext(R);
     if (i < 0) { ui.screen = 'results'; ui.animate = true; return views.results(); }
     const q = R.qs[i];
+    if (!isAdult() && R.qs.some(x => x.c === 'hot')) {
+      return `<button class="back" data-act="home">← До пари</button><h1>Раунд 18+</h1>${adultCard(R.by === S.partner ? `${esc(pName())} вибирає «Гаряче 18+»` : 'Гаряче 18+', '<button class="btn ghost" data-act="home">Не зараз</button>')}`;
+    }
     const know = R.mode === 'know' && !q.w;
     const opts = q.w ? ['Я', pName(), 'Обоє однаково'] : q.o;
     const ob = (kind, sel) => opts.map((o, k) => `<button class="opt ${kind === 'g' ? 'g' : ''} ${sel === k ? 'on' : ''}" data-act="pick" data-k="${kind}" data-v="${k}" aria-pressed="${sel === k}">${esc(o)}</button>`).join('');
@@ -598,6 +759,8 @@ const views = {
       ${st.done ? '' : `<p class="lead">${st.mine < st.n ? `Тобі лишилось ${qCount(st.n - st.mine)}. ` : ''}${st.theirs < st.n ? `${pn}: ${st.theirs} з ${st.n}. Результат оновиться сам.` : ''}</p>`}
       </section>`;
     html += togetherCard(st.done ? null : R);
+    const sea = S.partner ? seaStatus() : null;
+    if (st.done && sea && sea.urgent) html += seaCard(sea);
     if (st.mine < st.n) html += `<button class="btn sun" data-act="play" data-r="${esc(R.id)}">Відповідати далі</button>`;
     if (R.mode === 'know' && st.both) {
       html += `<div class="card"><h2>Хто кого краще знає</h2>
@@ -624,6 +787,47 @@ const views = {
     html += newRound('sun', 'Новий раунд');
     if (st.both) html += `<button class="btn ghost" data-act="shareResult" data-r="${esc(R.id)}">Поділитися результатом</button>`;
     return html;
+  },
+
+  sea() {
+    const g = ui.seaG || seaCur(), x = seaGame(g), pn = esc(pName()), sc = seaScoreText();
+    ui.seaG = g;
+    const back = '<button class="back" data-act="home">← До пари</button>';
+    const quit = `<nav class="links"><button data-act="seaQuit">${ui.quitting ? 'Точно здатися?' : 'Здатися'}</button></nav>`;
+    const l = x.last, said = l ? `${l.by ? pn : esc(me.name || 'Ти')}: ${SEA.name(l.c)} — ${SEA_RES[l.res]}` : '';
+    const mineB = () => seaBoard({ cls: 'small', ships: x.mine, marks: x.marks[0], last: l && l.by === 1 ? l.c : null, title: 'Моє поле' });
+
+    if (x.winner != null) {
+      const next = seaCur(), again = S.sea[next] && S.sea[next].by === S.partner;
+      return `${back}<section class="hero sm">${scene(0)}<h1>${x.winner === 0 ? 'Перемога!' : `${pn} перемагає`}</h1>
+        <p class="lead">${x.byQuit ? `${x.winner === 0 ? pn : esc(me.name || 'Ти')} здається. ` : ''}${sc}</p></section>
+        ${again ? `<div class="card"><h2>${pn} кличе на реванш</h2><button class="btn sun" data-act="seaNext">До бою</button></div>` : '<button class="btn sun" data-act="seaNext">Ще бій</button>'}
+        ${x.theirs ? `<div class="card seacard"><h2>Поле: ${pn}</h2>${seaBoard({ ships: x.theirs, marks: x.marks[1], title: 'Поле партнера' })}</div>` : ''}
+        ${x.mine ? `<div class="card seacard"><h2>Моє поле</h2>${mineB()}</div>` : ''}`;
+    }
+    if (!x.mine) {
+      if (!ui.fleet) ui.fleet = SEA.random();
+      return `${back}<h1>Розстав кораблі</h1>
+        <div class="card seacard">
+          <p>Тягни корабель, щоб пересунути. Торкнись, щоб розвернути.</p>
+          ${seaBoard({ cls: 'place', ships: ui.fleet, title: 'Розстановка кораблів' })}
+          <p class="err" role="alert">${esc(ui.seaHint)}</p>
+          <button class="btn ghost" data-act="seaShuffle">Перемішати</button>
+          <button class="btn" data-act="seaReady">До бою!</button>
+          <p class="mute">${x.theirs ? `${pn} вже на позиції.` : 'Хто перший розставить кораблі, той і починає.'}</p>
+        </div>`;
+    }
+    if (!x.ready) {
+      return `${back}<h1>${pn} розставляє кораблі…</h1>
+        <p class="lead">Бій почнеться сам. Можна поки повернутись до питань.</p>
+        <div class="card seacard"><h2>Моє поле</h2>${mineB()}</div>${quit}`;
+    }
+    const my = x.turn === 0;
+    return `${back}<div class="turn ${my ? 'my' : ''}" role="status"><b>${my ? 'Твій хід — стріляй' : `Ходить ${pn}`}</b><span>${said || (my ? 'Торкнись клітинки на полі партнера' : 'Зачекай трохи')}</span></div>
+      <div class="card seacard"><h2>Поле: ${pn}</h2>
+        ${seaBoard({ cls: my ? '' : 'wait', ships: x.theirs.filter(s => SEA.cells(s).every(c => x.marks[1].get(c) === 'sunk')), marks: x.marks[1], last: l && l.by === 0 ? l.c : null, live: my, title: 'Поле партнера' })}
+        ${seaLeft(x.theirs, x.marks[1])}</div>
+      <div class="card seacard"><h2>Моє поле</h2>${mineB()}</div>${quit}`;
   },
 
   custom() {
@@ -674,6 +878,7 @@ function reveal(R, i, st) {
 }
 
 const after = {
+  sea() { seaPlacing(); },
   start() {
     const f = document.getElementById('startForm');
     f.addEventListener('submit', ev => { ev.preventDefault(); actions.join(); });
@@ -761,13 +966,45 @@ const actions = {
   home() { go('room', { reveal: null, leaving: false }); },
   toStart() { go('start'); },
   setup() { go('setup', { leaving: false }); },
+  sea() {
+    const g = seaCur();
+    if (!S.sea[g]) send({ t: 'sea', g });
+    go('sea', { seaG: g, fleet: null, seaHint: '', quitting: false, leaving: false });
+  },
+  seaNext() { actions.sea(); },
+  seaShuffle() { ui.fleet = SEA.random(); ui.seaHint = ''; render(); },
+  seaReady() {
+    if (!SEA.valid(ui.fleet) || seaGame(ui.seaG).mine) return;
+    send({ t: 'fleet', g: ui.seaG, f: ui.fleet });
+    ui.fleet = null; render(); scrollTo(0, 0);
+  },
+  fire(b) {
+    const x = seaGame(ui.seaG), c = +b.dataset.c;
+    if (!x.ready || x.winner != null || x.turn !== 0 || x.marks[1].has(c)) return;
+    ui.quitting = false;
+    send({ t: 'shots', g: ui.seaG, s: [...(x.G.shots[me.id] || []), c] });
+    render();
+    if (seaGame(ui.seaG).winner != null) scrollTo(0, 0);
+  },
+  seaQuit() {
+    if (!ui.quitting) { ui.quitting = true; render(); return; }
+    ui.quitting = false;
+    send({ t: 'quit', g: ui.seaG }); render(); scrollTo(0, 0);
+  },
   custom() { go('custom', { leaving: false }); },
   mode(b) { ui.setup.mode = b.dataset.v; store.set('md:setup', ui.setup); render(); },
   cat(b) {
     const v = b.dataset.v, c = ui.setup.cats;
-    ui.setup.cats = c.includes(v) ? c.filter(x => x !== v) : [...c, v];
+    ui.askAdult = v === 'hot' && !c.includes(v) && !isAdult();
+    if (ui.askAdult) { render(); return; }
+    ui.setup.cats = c.includes(v) ? c.filter(x => x !== v) : [...c.filter(x => !(v === 'hot' && x === 'kid') && !(v === 'kid' && x === 'hot')), v]; // дитячі спогади з 18+ не змішуємо
     store.set('md:setup', ui.setup); render();
   },
+  adultYes() {
+    store.set('md:adult', true); ui.askAdult = false;
+    if (ui.screen === 'setup') actions.cat({ dataset: { v: 'hot' } }); else render();
+  },
+  adultNo() { ui.askAdult = false; render(); },
   count(b) { ui.setup.n = +b.dataset.v; store.set('md:setup', ui.setup); render(); },
   start() {
     const qs = pick(ui.setup.cats, ui.setup.n);
@@ -823,4 +1060,5 @@ boot();
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
+resumeWipes();
 }
